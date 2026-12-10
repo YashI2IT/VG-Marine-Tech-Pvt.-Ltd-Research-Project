@@ -1,13 +1,17 @@
-import { delay } from "@/lib/delay";
-import { events } from "@/data/mock";
+import { api } from "@/lib/api";
 import type { ThermalEvent } from "@/types/domain";
 
 export async function listEvents(): Promise<ThermalEvent[]> {
-  await delay();
-  return events;
+  const res = await api.get("/thermal/events");
+  return res.data;
 }
 
 export async function getEvent(id: string): Promise<ThermalEvent | undefined> {
-  await delay();
-  return events.find((e) => e.id === id);
+  try {
+    const res = await api.get(`/thermal/events/${encodeURIComponent(id)}`);
+    return res.data;
+  } catch (err: any) {
+    if (err.response?.status === 404) return undefined;
+    throw err;
+  }
 }

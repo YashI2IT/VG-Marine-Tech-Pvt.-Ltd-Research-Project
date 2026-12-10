@@ -3,19 +3,35 @@
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { EmptyState, LoadingState } from "@/components/ui/States";
-import { getBatteryByVehicle } from "@/services/batteries";
-import { getVehicle } from "@/services/vehicles";
+import { cachedApiGet, extractApiErrorMessage } from "@/lib/api";
+import type { Vehicle } from "@/types/domain";
 import { useParams, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 export default function VehicleBatteryIndexPage() {
   const { vehicleId } = useParams<{ vehicleId: string }>();
   const router = useRouter();
+  const [error, setError] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
 
   useEffect(() => {
-    Promise.all([getVehicle(vehicleId), getBatteryByVehicle(vehicleId)]).then(([vehicle, battery]) => {
-      if (vehicle && battery) router.replace(`/vehicles/${vehicleId}/battery/${battery.id}`);
-    });
+    let active = true;
+    cachedApiGet<Vehicle>(`/vehicles/${encodeURIComponent(vehicleId)}`, 3000)
+      .then(({ data: vehicle }) => {
+        if (!active) return;
+        if (vehicle?.batteryId) {
+          router.replace(`/vehicles/${vehicleId}/battery/${vehicle.batteryId}`);
+        } else {
+          setNotFound(true);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(extractApiErrorMessage(err, "Unable to locate vehicle battery pack."));
+      });
+    return () => {
+      active = false;
+    };
   }, [router, vehicleId]);
 
   return (
@@ -28,7 +44,7 @@ export default function VehicleBatteryIndexPage() {
           { label: "Battery" },
         ]}
       />
-      <QueryGate loading error={null} empty={<EmptyState title="Battery not found" />} isEmpty={false}>
+      <QueryGate loading={!error && !notFound} error={error} empty={<EmptyState title="Battery not found" />} isEmpty={notFound}>
         <LoadingState label="Opening pack" />
       </QueryGate>
     </div>

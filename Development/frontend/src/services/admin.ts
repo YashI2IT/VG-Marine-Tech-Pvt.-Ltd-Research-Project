@@ -266,4 +266,19 @@ export async function runMaintenanceDiagnostics(): Promise<{
   return data;
 }
 
+export async function downloadAdminInvoice(invoiceId: string): Promise<void> {
+  const res = await api.get(`/admin/billing/invoices/${encodeURIComponent(invoiceId)}/download`, {
+    responseType: "blob",
+  });
+  const blob = new Blob([res.data], { type: "text/csv" });
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${invoiceId}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  window.URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+}
+
 

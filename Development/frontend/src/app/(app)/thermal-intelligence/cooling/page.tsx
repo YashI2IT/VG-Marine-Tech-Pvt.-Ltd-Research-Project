@@ -7,7 +7,7 @@ import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { listCooling } from "@/services/thermal";
 import { Drawer } from "@/components/ui/Overlay";
@@ -28,7 +28,6 @@ export default function CoolingPage() {
         description="Thermal rejection efficiency and rate-of-decay analysis derived from available telemetry."
         crumbs={[{ href: "/thermal-intelligence", label: "Thermal intelligence" }, { label: "Cooling" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No cooling diagnostics available" />}>
         {data && primary ? (
           <div className="space-y-5">

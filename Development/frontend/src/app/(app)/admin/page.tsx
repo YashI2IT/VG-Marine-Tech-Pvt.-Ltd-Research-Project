@@ -153,55 +153,34 @@ export default function AdminHubPage() {
                   action={<StatusBadge label="Architecture Operational" tone="healthy" />}
                 />
                 <div className="space-y-3">
-                  {(data.platformServices || [
-                    {
-                      service: "Express API Gateway",
-                      status: "healthy",
-                      uptime: "Active",
-                      latency: `${data.traffic.avgLatencyMs}ms`,
-                      badge: "Operational",
-                      subtext: `Port 3001 · Latency: ${data.traffic.avgLatencyMs}ms`,
-                    },
-                    {
-                      service: "CNN-LSTM Virtual Sensor Engine",
-                      status: "healthy",
-                      uptime: "Active",
-                      latency: "11.8ms",
-                      badge: "Active",
-                      subtext: "PyTorch Inference Worker · Port 8000",
-                    },
-                    {
-                      service: "Hyperledger Fabric Anchor Service",
-                      status: "healthy",
-                      uptime: "Synced",
-                      latency: "8ms",
-                      badge: "Synced",
-                      subtext: `SHA-256 Merkle Commits: ${data.billing.blockchainTxCount} txs`,
-                    },
-                    {
-                      service: "PostgreSQL 18 Data Tier",
-                      status: "healthy",
-                      uptime: "Connected",
-                      latency: "1.2ms",
-                      badge: "Connected",
-                      subtext: "Relational ACID Store · Port 5432",
-                    },
-                  ]).map((svc, idx) => (
-                    <div key={idx} className="flex items-center justify-between rounded-2xl bg-[#eff6ff] p-3 text-sm">
-                      <div className="flex items-center gap-3">
-                        <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-blue-600 font-semibold text-xs shadow-sm">
-                          {svc.service.includes("API") ? "API" : svc.service.includes("CNN") ? "ML" : svc.service.includes("Postgre") ? "DB" : "TX"}
+                  {(data.platformServices || []).length > 0 ? (
+                    data.platformServices!.map((svc, idx) => (
+                      <div key={idx} className="flex items-center justify-between rounded-2xl bg-[#eff6ff] p-3 text-sm">
+                        <div className="flex items-center gap-3">
+                          <div className="flex h-8 w-8 items-center justify-center rounded-full bg-white text-blue-600 font-semibold text-xs shadow-sm">
+                            {svc.service.includes("API") ? "API" : svc.service.includes("CNN") ? "ML" : svc.service.includes("Postgre") ? "DB" : "TX"}
+                          </div>
+                          <div>
+                            <p className="font-semibold text-slate-900">{svc.service}</p>
+                            <p className="text-xs text-slate-500">{svc.subtext || `Latency: ${svc.latency}`}</p>
+                          </div>
                         </div>
-                        <div>
-                          <p className="font-semibold text-slate-900">{svc.service}</p>
-                          <p className="text-xs text-slate-500">{svc.subtext || `Latency: ${svc.latency}`}</p>
-                        </div>
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                            svc.status === "healthy"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {svc.badge || svc.uptime}
+                        </span>
                       </div>
-                      <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-                        {svc.badge || svc.uptime}
-                      </span>
+                    ))
+                  ) : (
+                    <div className="rounded-2xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400">
+                      No live service probes returned from backend.
                     </div>
-                  ))}
+                  )}
                 </div>
               </Card>
 

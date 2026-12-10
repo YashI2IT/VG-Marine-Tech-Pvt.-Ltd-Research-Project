@@ -7,12 +7,16 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { useAsyncData } from "@/hooks/useAsyncData";
+import { useActionLock } from "@/hooks/useActionLock";
+import { InlineBanner } from "@/components/ui/Feedback";
+import { extractApiErrorMessage } from "@/lib/api";
 import {
   getAdminBilling,
   getBillingPlans,
   createBillingOrder,
   verifyBillingPayment,
   devSimulatePayment,
+  downloadAdminInvoice,
   type PlanOption,
 } from "@/services/admin";
 import {
@@ -131,8 +135,19 @@ export default function AdminBillingPage() {
   };
 
 
-  const handleDownloadInvoice = (invId: string) => {
-    alert(`Downloading receipt for statement ${invId} (PDF format). Saved to client storage.`);
+  const { run } = useActionLock();
+  const [downloadFeedback, setDownloadFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
+
+  const handleDownloadInvoice = async (invId: string) => {
+    await run(`dl-invoice-${invId}`, async () => {
+      try {
+        setDownloadFeedback(null);
+        await downloadAdminInvoice(invId);
+        setDownloadFeedback({ tone: "success", message: `Downloaded statement ${invId} (CSV).` });
+      } catch (err) {
+        setDownloadFeedback({ tone: "error", message: extractApiErrorMessage(err, `Failed to download invoice ${invId}.`) });
+      }
+    });
   };
 
   return (
@@ -151,6 +166,14 @@ export default function AdminBillingPage() {
           <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
           <span>{paymentSuccess}</span>
         </div>
+      )}
+
+      {downloadFeedback && (
+        <InlineBanner
+          tone={downloadFeedback.tone}
+          message={downloadFeedback.message}
+          onDismiss={() => setDownloadFeedback(null)}
+        />
       )}
 
       <QueryGate loading={loading} error={error} onRetry={reload}>

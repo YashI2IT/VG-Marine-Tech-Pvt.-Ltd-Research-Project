@@ -1,13 +1,17 @@
 "use client";
 
 import { Button } from "@/components/ui/Button";
-import { Card, SectionHeader } from "@/components/ui/Card";
+import { Card } from "@/components/ui/Card";
 import { Field, TextInput } from "@/components/ui/Form";
+import { InlineBanner } from "@/components/ui/Feedback";
 import { KpiCard } from "@/components/ui/KpiCard";
+import { Modal } from "@/components/ui/Overlay";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
-import { StatusBadge } from "@/components/ui/StatusBadge";
+import { useActionLock } from "@/hooks/useActionLock";
 import { useAsyncData } from "@/hooks/useAsyncData";
+import { extractApiErrorMessage } from "@/lib/api";
+import { PERSON_NAME_REGEX } from "@/lib/constants";
 import {
   createAdminUser,
   deleteAdminUser,
@@ -42,6 +46,9 @@ export default function UserPoolPage() {
   const [newRole, setNewRole] = useState("user");
   const [modalLoading, setModalLoading] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AdminUser | null>(null);
+  const { run } = useActionLock();
 
   const users = data?.users || [];
 
@@ -56,59 +63,77 @@ export default function UserPoolPage() {
 
   async function handleCreateUser(e: React.FormEvent) {
     e.preventDefault();
+    if (!PERSON_NAME_REGEX.test(newName.trim())) {
+      setModalError("Full name must start with a letter and cannot contain numbers or special characters.");
+      return;
+    }
     if (!newEmail.includes("@") || newPassword.length < 6) {
       setModalError("Please provide a valid email and password (min 6 characters).");
       return;
     }
-    setModalLoading(true);
-    setModalError(null);
-    try {
-      await createAdminUser({
-        name: newName,
-        email: newEmail,
-        password: newPassword,
-        role: newRole,
-      });
-      setShowModal(false);
-      setNewName("");
-      setNewEmail("");
-      setNewPassword("");
-      reload();
-    } catch (err: any) {
-      setModalError(err.response?.data?.error || "Failed to create user.");
-    } finally {
-      setModalLoading(false);
-    }
+    await run("create-user", async () => {
+      setModalLoading(true);
+      setModalError(null);
+      try {
+        await createAdminUser({
+          name: newName.trim(),
+          email: newEmail.trim(),
+          password: newPassword,
+          role: newRole,
+        });
+        setShowModal(false);
+        setNewName("");
+        setNewEmail("");
+        setNewPassword("");
+        setFeedback({ tone: "success", message: "User account provisioned and persisted to PostgreSQL." });
+        await reload();
+      } catch (err) {
+        setModalError(extractApiErrorMessage(err, "Failed to create user."));
+      } finally {
+        setModalLoading(false);
+      }
+    });
   }
 
   async function handleToggleStatus(u: AdminUser) {
     const nextStatus = u.status === "active" ? "suspended" : "active";
-    try {
-      await updateAdminUser(u.id, { status: nextStatus });
-      reload();
-    } catch (err) {
-      alert("Failed to update status");
-    }
+    await run(`toggle-status-${u.id}`, async () => {
+      try {
+        await updateAdminUser(u.id, { status: nextStatus });
+        setFeedback({ tone: "success", message: `Account ${u.email} status updated to ${nextStatus}.` });
+        await reload();
+      } catch (err) {
+        setFeedback({ tone: "error", message: extractApiErrorMessage(err, "Failed to update account status.") });
+      }
+    });
   }
 
   async function handleRoleChange(u: AdminUser, role: string) {
-    try {
-      await updateAdminUser(u.id, { role });
-      reload();
-    } catch (err) {
-      alert("Failed to update role");
-    }
+    await run(`role-change-${u.id}`, async () => {
+      try {
+        await updateAdminUser(u.id, { role });
+        setFeedback({ tone: "success", message: `Assigned role '${role}' to ${u.email}.` });
+        await reload();
+      } catch (err) {
+        setFeedback({ tone: "error", message: extractApiErrorMessage(err, "Failed to update user role.") });
+      }
+    });
   }
 
-  async function handleDelete(u: AdminUser) {
-    if (confirm(`Are you sure you want to remove ${u.email} from the user pool?`)) {
+  async function confirmDeleteUser() {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    await run(`delete-user-${target.id}`, async () => {
       try {
-        await deleteAdminUser(u.id);
-        reload();
+        await deleteAdminUser(target.id);
+        setDeleteTarget(null);
+        setFeedback({ tone: "success", message: `Removed ${target.email} from the user pool.` });
+        await reload();
       } catch (err) {
-        alert("Failed to delete user");
+        setDeleteTarget(null);
+        setFeedback({ tone: "error", message: extractApiErrorMessage(err, "Failed to delete user.") });
       }
-    }
+    });
   }
 
   return (
@@ -119,7 +144,6 @@ export default function UserPoolPage() {
           description="View, provision, and audit authenticated operator, analyst, and administrator accounts."
           crumbs={[
             { href: "/admin", label: "Admin Hub" },
-            { href: "/admin", label: "Admin Hub" },
             { label: "User Pool" },
           ]}
         />
@@ -128,6 +152,10 @@ export default function UserPoolPage() {
           Add User
         </Button>
       </div>
+
+      {feedback && (
+        <InlineBanner tone={feedback.tone} message={feedback.message} onDismiss={() => setFeedback(null)} />
+      )}
 
       <QueryGate loading={loading} error={error} onRetry={reload}>
         <div className="space-y-6">
@@ -252,9 +280,10 @@ export default function UserPoolPage() {
                         </td>
                         <td className="py-3.5 text-right">
                           <button
-                            onClick={() => handleDelete(u)}
+                            type="button"
+                            onClick={() => setDeleteTarget(u)}
                             title="Delete User"
-                            className="rounded-full p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition"
+                            className="cursor-pointer rounded-full p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
@@ -345,6 +374,17 @@ export default function UserPoolPage() {
               </div>
             </div>
           )}
+          <Modal
+            open={!!deleteTarget}
+            title="Remove user from pool?"
+            confirmLabel="Remove User"
+            onClose={() => setDeleteTarget(null)}
+            onConfirm={confirmDeleteUser}
+          >
+            {deleteTarget
+              ? `This will revoke workspace access for ${deleteTarget.email} and remove their user record.`
+              : null}
+          </Modal>
         </div>
       </QueryGate>
     </div>

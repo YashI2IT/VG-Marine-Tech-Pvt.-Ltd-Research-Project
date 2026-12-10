@@ -2,6 +2,48 @@ import { StatusBadge } from "./StatusBadge";
 import type { Severity } from "@/types/domain";
 import type { ReactNode } from "react";
 import { Card } from "./Card";
+import { AlertCircle, CheckCircle2, X } from "lucide-react";
+
+export function InlineBanner({
+  tone,
+  message,
+  onDismiss,
+}: {
+  tone: "success" | "error";
+  message: string;
+  onDismiss?: () => void;
+}) {
+  const isSuccess = tone === "success";
+  return (
+    <div
+      role="status"
+      className={`flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-sm font-medium ${
+        isSuccess
+          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+          : "border-rose-200 bg-rose-50 text-rose-800"
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        {isSuccess ? (
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+        ) : (
+          <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+        )}
+        <span>{message}</span>
+      </div>
+      {onDismiss ? (
+        <button
+          type="button"
+          onClick={onDismiss}
+          aria-label="Dismiss notification"
+          className="cursor-pointer rounded-full p-1 hover:bg-black/5"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 export function AlertCard({
   title,

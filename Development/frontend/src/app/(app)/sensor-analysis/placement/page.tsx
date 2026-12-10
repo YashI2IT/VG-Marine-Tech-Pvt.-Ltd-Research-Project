@@ -4,7 +4,6 @@ import { Card, SectionHeader } from "@/components/ui/Card";
 import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
-import { DemoBanner } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { getSensorPlacement } from "@/services/sensors";
 import { Layers, Info, CheckCircle2, AlertCircle } from "lucide-react";
@@ -22,7 +21,6 @@ export default function SensorPlacementPage() {
           { label: "Placement" },
         ]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload}>
         {data ? (
           <div className="space-y-5">

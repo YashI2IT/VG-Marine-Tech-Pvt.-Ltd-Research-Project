@@ -6,7 +6,7 @@ import { SearchInput, Select } from "@/components/ui/Form";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatTime } from "@/lib/format";
 import { listEvents } from "@/services/events";
@@ -33,7 +33,6 @@ export default function EventsPage() {
         title="Thermal events"
         crumbs={[{ href: "/dashboard", label: "Home" }, { label: "Thermal events" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No thermal events" />}>
         <Card>
           <div className="mb-4 flex flex-col gap-3 sm:flex-row">

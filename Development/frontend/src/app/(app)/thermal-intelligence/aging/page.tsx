@@ -7,7 +7,7 @@ import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { listAging } from "@/services/thermal";
 
@@ -21,7 +21,6 @@ export default function AgingPage() {
         description="Thermal exposure indicator only. This is not a State of Health (SOH) or capacity prediction."
         crumbs={[{ href: "/thermal-intelligence", label: "Thermal intelligence" }, { label: "Aging" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No exposure records" />}>
         {data ? (
           <div className="space-y-5">
@@ -34,8 +33,20 @@ export default function AgingPage() {
               <p className="text-sm text-emerald-900">Thermal exposure ≠ actual SOH. No capacity fade model is running in this UI.</p>
             </Card>
             <Card>
-              <SectionHeader title="Exposure trend" />
-              <TrendChart data={data[0].trend.map((v, i) => ({ label: `W${i + 1}`, value: v }))} unit="h" />
+              <SectionHeader title="Temperature envelope snapshot" kicker={data[0].batteryId} />
+              {data[0].trend.length > 0 ? (
+                <TrendChart
+                  data={data[0].trend.map((v, i) => ({
+                    label: i === 0 ? "Tmin" : i === 1 ? "Tavg" : `T${i + 1}`,
+                    value: v,
+                  }))}
+                  unit="°C"
+                />
+              ) : (
+                <p className="py-6 text-center text-xs text-slate-400">
+                  No temperature envelope history recorded yet for this pack.
+                </p>
+              )}
             </Card>
             <Card>
               <DataTable

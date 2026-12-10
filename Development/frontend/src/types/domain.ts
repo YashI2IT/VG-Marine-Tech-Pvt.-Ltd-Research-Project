@@ -119,9 +119,10 @@ export interface SensorHealth {
   id: string;
   vehicleId: string;
   location: string;
-  physicalValue: number;
-  virtualValue: number;
-  residual: number;
+  physicalValue: number | null;
+  virtualValue: number | null;
+  residual: number | null;
+  residualDisplay?: string;
   status: HealthStatus;
   faultType: SensorFaultType;
   confidence: number;

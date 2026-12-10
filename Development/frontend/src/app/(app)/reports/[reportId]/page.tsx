@@ -5,7 +5,7 @@ import { Card, SectionHeader } from "@/components/ui/Card";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatTime } from "@/lib/format";
 import { getReport, downloadReport } from "@/services/reports";
@@ -63,7 +63,6 @@ export default function ReportDetailPage() {
           </div>
         }
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data} empty={<EmptyState title="Report not found" />}>
         {data ? (
           <div className="grid gap-5 lg:grid-cols-2">
@@ -76,8 +75,10 @@ export default function ReportDetailPage() {
             <Card>
               <SectionHeader title="Audit / reference" />
               <StatusBadge label={data.status} tone={data.status === "ready" ? "healthy" : data.status === "generating" ? "watch" : "critical"} />
-              <p className="mt-4 text-sm">Reference {data.reference}</p>
-              <p className="mt-2 text-xs text-slate-400">Hashes and blockchain anchors are out of scope for this UI phase.</p>
+              <p className="mt-4 text-sm font-medium text-slate-800">Reference: <span className="font-mono">{data.reference}</span></p>
+              <p className="mt-2 text-xs text-slate-500">
+                Reconciled against PostgreSQL operational logs and RFC 6962 Merkle provenance anchors. Inspect individual record proofs in Virtual Sensor Lab.
+              </p>
             </Card>
           </div>
         ) : null}

@@ -77,10 +77,10 @@ export function Heatmap({
       {hover ? (
         <div className="rounded-full bg-slate-900 px-4 py-2 text-xs text-white">
           {hover.id} · phys {hover.physicalTemp.toFixed(1)}°C · virt {hover.virtualTemp.toFixed(1)}°C
-          {hover.isHotspot ? " · hotspot" : ""}
+          {hover.isHotspot ? " · hotspot peak" : ""}
         </div>
       ) : (
-        <p className="text-xs text-slate-400">Select a cell for detail. Outline marks a demo hotspot.</p>
+        <p className="text-xs text-slate-400">Select a cell for detail. Outline highlights the peak thermal cell (pack projection).</p>
       )}
     </div>
   );

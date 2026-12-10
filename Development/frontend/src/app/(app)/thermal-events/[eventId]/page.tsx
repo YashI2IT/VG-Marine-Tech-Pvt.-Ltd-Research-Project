@@ -7,7 +7,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { RecommendationCard } from "@/components/ui/Feedback";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatNumber, formatTime } from "@/lib/format";
 import { getEvent } from "@/services/events";
@@ -27,7 +27,6 @@ export default function EventDetailPage() {
           { label: eventId },
         ]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data} empty={<EmptyState title="Event not found" />}>
         {data ? (
           <div className="space-y-5">

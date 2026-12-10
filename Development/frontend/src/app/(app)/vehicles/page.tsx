@@ -5,7 +5,7 @@ import { Card } from "@/components/ui/Card";
 import { SearchInput } from "@/components/ui/Form";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { listVehicles } from "@/services/vehicles";
 import { useMemo, useState } from "react";
@@ -25,7 +25,6 @@ export default function VehiclesPage() {
         description="Inventory of monitored vehicles and pack thermal status."
         crumbs={[{ href: "/dashboard", label: "Home" }, { label: "Vehicles" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && rows.length === 0} empty={<EmptyState title="No vehicles found" />}>
         <Card>
           <div className="mb-4">

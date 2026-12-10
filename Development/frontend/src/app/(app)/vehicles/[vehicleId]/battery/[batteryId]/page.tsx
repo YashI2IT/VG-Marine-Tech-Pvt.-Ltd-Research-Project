@@ -7,7 +7,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Tabs } from "@/components/ui/Tabs";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatNumber } from "@/lib/format";
 import { getBattery } from "@/services/batteries";
@@ -17,7 +17,7 @@ import { useState } from "react";
 
 export default function BatteryDetailPage() {
   const { vehicleId, batteryId } = useParams<{ vehicleId: string; batteryId: string }>();
-  const { data, loading, error, reload } = useAsyncData(() => getBattery(batteryId), [batteryId]);
+  const { data, loading, error, reload } = useAsyncData(() => getBattery(batteryId, vehicleId), [batteryId, vehicleId]);
   const [moduleId, setModuleId] = useState<string | null>(null);
   const [selected, setSelected] = useState<Cell | null>(null);
   const [mode, setMode] = useState("virtual");
@@ -28,14 +28,13 @@ export default function BatteryDetailPage() {
     <div>
       <PageHeader
         title={`Battery ${batteryId}`}
-        description="Vehicle → battery → module → cell foundation. Values are demo."
+        description="Vehicle pack thermal distribution and cell telemetry."
         crumbs={[
           { href: "/vehicles", label: "Vehicles" },
           { href: `/vehicles/${vehicleId}`, label: vehicleId },
           { label: batteryId },
         ]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data} empty={<EmptyState title="Battery not found" />}>
         {data && module ? (
           <div className="space-y-5">
@@ -88,7 +87,7 @@ export default function BatteryDetailPage() {
                     <p>Physical {formatNumber(selected.physicalTemp)}°C</p>
                     <p>Virtual {formatNumber(selected.virtualTemp)}°C</p>
                     <StatusBadge label={selected.status} tone={selected.status} />
-                    {selected.isHotspot ? <p className="text-rose-600">Demo hotspot flag</p> : null}
+                    {selected.isHotspot ? <p className="text-rose-600 font-medium">Peak Thermal Node (Pack Model Projection)</p> : null}
                   </div>
                 ) : (
                   <p className="text-sm text-slate-500">Select a cell on the heatmap.</p>

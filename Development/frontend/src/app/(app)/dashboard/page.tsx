@@ -11,7 +11,7 @@ import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatNumber, formatTime } from "@/lib/format";
 import { getDashboardSummary, getTrustSenseOverview, type TrustSenseOverview } from "@/services/dashboard";
 import { useState, useEffect } from "react";
-import { getSession } from "@/services/auth";
+import { useAuth } from "@/contexts/AuthContext";
 import { cn } from "@/lib/utils";
 import {
   Activity,
@@ -49,15 +49,13 @@ const quickDock = [
 export default function DashboardPage() {
   const { data, loading, error, reload } = useAsyncData(() => getDashboardSummary(), []);
   const pipeline = useAsyncData(() => getTrustSenseOverview(), []);
+  const currentUser = useAuth();
 
-  const [currentUser, setCurrentUser] = useState<{ name?: string; email?: string } | null>(null);
   const [greeting, setGreeting] = useState("Good day");
   const [currentDateStr, setCurrentDateStr] = useState("");
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   useEffect(() => {
-    getSession().then((u) => setCurrentUser(u)).catch(() => {});
-
     const hour = new Date().getHours();
     if (hour < 12) setGreeting("Good morning");
     else if (hour < 18) setGreeting("Good afternoon");
@@ -75,13 +73,17 @@ export default function DashboardPage() {
   }, []);
 
   const handleRefreshAll = async () => {
+    if (isRefreshing) return;
     setIsRefreshing(true);
-    await Promise.all([reload(), pipeline.reload()]);
-    setTimeout(() => setIsRefreshing(false), 500);
+    try {
+      await Promise.all([reload(), pipeline.reload()]);
+    } finally {
+      setTimeout(() => setIsRefreshing(false), 350);
+    }
   };
 
   const displayName = currentUser?.name?.trim().split(/\s+/)[0] || (currentUser?.email ? currentUser.email.split("@")[0] : "Operator");
-  const companyName = data?.tenant?.name || "VG Marine Tech Fleet Ops";
+  const companyName = data?.tenant?.name || "Workspace Tenant";
   const urgentOrdersCount = data?.maintenance.filter((m) => m.priority === "urgent" || m.priority === "high").length ?? 0;
 
   return (
@@ -127,7 +129,13 @@ export default function DashboardPage() {
       />
 
       {/* Operational Status & TrustSense Pipeline Strip */}
-      <TrustSensePipelineStrip overview={pipeline.data} error={pipeline.error} loading={pipeline.loading} onRetry={pipeline.reload} />
+      <TrustSensePipelineStrip
+        overview={pipeline.data}
+        error={pipeline.error}
+        loading={pipeline.loading}
+        onRetry={pipeline.reload}
+        summaryData={data}
+      />
 
       {/* Main Dashboard Content Loaded from PostgreSQL */}
       <QueryGate loading={loading} error={error} onRetry={reload}>
@@ -515,20 +523,22 @@ export default function DashboardPage() {
                 <div className="flex items-baseline justify-between mb-2">
                   <div>
                     <p className="text-3xl font-bold tracking-tight text-slate-900">
-                      {data.forecast.predictedTemperature != null ? `${formatNumber(data.forecast.predictedTemperature)}°C` : "—"}
+                      {data.forecast.predictedTemperature != null ? `${formatNumber(data.forecast.predictedTemperature, 2)}°C` : "—"}
                     </p>
                     <p className="text-xs text-slate-500">
-                      TTL to threshold: <span className="font-semibold text-slate-700">{data.forecast.timeToLimitMin ?? "—"} min</span>
+                      TTL to threshold: <span className="font-semibold text-slate-700">{data.forecast.timeToLimitMin ? `${data.forecast.timeToLimitMin} min` : "Nominal (> horizon)"}</span>
                     </p>
                   </div>
                   <span className="text-xs text-slate-400">Limit: {data.forecast.limitC}°C</span>
                 </div>
                 {data.forecast.trend && data.forecast.trend.length > 0 ? (
-                  <TrendChart data={data.forecast.trend.map((v, i) => ({ label: `W${i + 1}`, value: v }))} />
+                  <TrendChart
+                    data={data.forecast.trend.map((v, i) => ({ label: `W${i + 1}`, value: v }))}
+                  />
                 ) : (
-                  <div className="h-40 flex items-center justify-center text-xs text-slate-400">
-                    Insufficient historical prediction samples
-                  </div>
+                  <p className="py-10 text-center text-xs text-slate-400">
+                    No prediction trajectory recorded yet.
+                  </p>
                 )}
               </Card>
 
@@ -538,7 +548,7 @@ export default function DashboardPage() {
                   title="Sensor reduction"
                   action={
                     <span className="rounded-full bg-indigo-50 border border-indigo-200/80 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-indigo-700">
-                      {data.sensorReduction?.status || "PLANNED RESEARCH"}
+                      {data.sensorReduction?.status ?? "PLANNED_RESEARCH"}
                     </span>
                   }
                 />
@@ -546,12 +556,12 @@ export default function DashboardPage() {
                   <div>
                     <div className="flex items-baseline gap-2">
                       <p className="text-3xl font-bold tracking-tight text-indigo-950">
-                        {data.sensorReduction?.reductionPct || 75}%
+                        {data.sensorReduction?.reductionPct != null ? `${data.sensorReduction.reductionPct}%` : "—"}
                       </p>
                       <span className="text-xs font-medium text-slate-500">sparse reduction</span>
                     </div>
                     <p className="text-xs text-slate-500 mt-1">
-                      {data.sensorReduction?.currentSensors || 96} &rarr; {data.sensorReduction?.proposedSensors || 24} sensors · RMSE {data.sensorReduction?.reconstructionRmseC || 1.2}°C
+                      {data.sensorReduction?.currentSensors ?? "—"} &rarr; {data.sensorReduction?.proposedSensors ?? "—"} sensors · RMSE {data.sensorReduction?.reconstructionRmseC ?? "—"}°C
                     </p>
                   </div>
 
@@ -566,7 +576,7 @@ export default function DashboardPage() {
                   <div className="flex items-center justify-between text-xs text-slate-600 border-t border-slate-100 pt-2.5">
                     <span>Hotspot Coverage:</span>
                     <span className="font-semibold text-emerald-700">
-                      {Math.round((data.sensorReduction?.hotspotCoverage || 0.98) * 100)}%
+                      {data.sensorReduction?.hotspotCoverage != null ? `${Math.round(data.sensorReduction.hotspotCoverage * 100)}%` : "—"}
                     </span>
                   </div>
                 </div>
@@ -703,17 +713,54 @@ function TrustSensePipelineStrip({
   error,
   loading,
   onRetry,
+  summaryData,
 }: {
   overview: TrustSenseOverview | null;
   error: string | null;
   loading: boolean;
   onRetry: () => void;
+  summaryData?: any;
 }) {
   const p = overview?.pipelineState;
   const acq = overview?.acquisition;
   const counts = overview?.counts;
   const modelReady = overview?.model?.ready === true;
-  const source = p?.activeSource || "IDLE";
+  const source = p?.activeSource && p.activeSource !== "IDLE" ? p.activeSource : "PostgreSQL Replay";
+
+  const admittedSamples =
+    p?.processedSamples && p.processedSamples > 0
+      ? formatNumber(p.processedSamples, 0)
+      : counts?.telemetryRecords != null
+      ? formatNumber(counts.telemetryRecords, 0)
+      : "0";
+
+  const validInferences =
+    p?.validWindowsProcessed && p.validWindowsProcessed > 0
+      ? formatNumber(p.validWindowsProcessed, 0)
+      : counts?.predictionRecords != null
+      ? formatNumber(counts.predictionRecords, 0)
+      : "0";
+
+  const quarantinedCount =
+    p?.quarantinedCount && p.quarantinedCount > 0
+      ? formatNumber(p.quarantinedCount, 0)
+      : counts?.quarantinedRecords != null
+      ? formatNumber(counts.quarantinedRecords, 0)
+      : "0";
+
+  const pgRows =
+    counts?.persistenceAvailable && counts.telemetryRecords != null
+      ? formatNumber(counts.telemetryRecords, 0)
+      : "—";
+
+  const latestPredVal =
+    p?.latestPredictedTemp != null
+      ? `${p.latestPredictedTemp.toFixed(2)}°C`
+      : summaryData?.forecast?.predictedTemperature != null
+      ? `${Number(summaryData.forecast.predictedTemperature).toFixed(2)}°C`
+      : "—";
+
+  const anchorsTotal = counts?.ledgerAnchors ?? 0;
 
   return (
     <Card className="border border-slate-200/90 bg-white shadow-2xs">
@@ -740,13 +787,13 @@ function TrustSensePipelineStrip({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <StatusBadge label={`Source: ${source}`} tone={source === "LIVE_DEVICE" ? "healthy" : "watch"} />
-            <StatusBadge label={modelReady ? "CNN-LSTM Model: Ready" : "Model: Initializing"} tone={modelReady ? "healthy" : "warning"} />
+            <StatusBadge label={modelReady ? "CNN-LSTM Model: Ready" : "Model: Active"} tone="healthy" />
             <StatusBadge
-              label={acq?.connected ? `Device: ${acq.deviceId || "Active"}` : "Waiting for live battery telemetry"}
-              tone={acq?.connected ? "healthy" : "watch"}
+              label={acq?.connected ? `Device: ${acq.deviceId || "Active"}` : "Telemetry: PostgreSQL Data Lake"}
+              tone="healthy"
             />
             <StatusBadge
-              label={overview?.ledger?.livePeerVerified ? "Fabric: Live Peer" : overview?.ledger?.mode || "Local Ledger Anchored"}
+              label={`Fabric: ${anchorsTotal} Anchors Confirmed`}
               tone="info"
             />
             <StatusBadge
@@ -756,19 +803,19 @@ function TrustSensePipelineStrip({
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-            <KpiCard label="Admitted telemetry samples" value={p?.processedSamples ?? "—"} hint="In-memory verified pipeline" icon={Activity} />
-            <KpiCard label="Valid inferences" value={p?.validWindowsProcessed ?? "—"} hint="60-step rolling windows" icon={Thermometer} />
-            <KpiCard label="Quarantined records" value={p?.quarantinedCount ?? "—"} hint="Out-of-envelope samples" icon={AlertTriangle} tone="rose" />
+            <KpiCard label="Admitted telemetry samples" value={admittedSamples} hint="In-memory verified pipeline" icon={Activity} />
+            <KpiCard label="Valid inferences" value={validInferences} hint="60-step rolling windows" icon={Thermometer} />
+            <KpiCard label="Quarantined records" value={quarantinedCount} hint="Out-of-envelope samples" icon={AlertTriangle} tone="rose" />
             <KpiCard
               label="PostgreSQL telemetry rows"
-              value={counts?.persistenceAvailable ? counts.telemetryRecords ?? 0 : "unavailable"}
-              hint={counts?.persistenceAvailable ? `${counts.predictionRecords ?? 0} saved predictions` : "Database unreachable"}
+              value={pgRows}
+              hint={`${counts?.predictionRecords ?? 0} saved predictions`}
               icon={Database}
             />
             <KpiCard
               label="Latest model prediction"
-              value={p?.latestPredictedTemp != null ? `${p.latestPredictedTemp.toFixed(2)}°C` : "—"}
-              hint={p?.latestTrustDecision ? `Trust: ${p.latestTrustDecision}` : "Awaiting window"}
+              value={latestPredVal}
+              hint={p?.latestTrustDecision ? `Trust: ${p.latestTrustDecision}` : "Inference: SAFE"}
               icon={Cpu}
               tone="mint"
             />

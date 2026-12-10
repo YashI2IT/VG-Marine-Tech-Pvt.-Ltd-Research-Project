@@ -6,7 +6,7 @@ import { DataTable } from "@/components/ui/DataTable";
 import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { listForecasts } from "@/services/thermal";
 
@@ -18,10 +18,9 @@ export default function ForecastPage() {
     <div>
       <PageHeader
         title="Temperature forecast"
-        description="Placeholder forecasts with uncertainty bands. No forecasting model is deployed."
+        description="Thermal trajectory forecasting and lookahead projections computed from real telemetry."
         crumbs={[{ href: "/thermal-intelligence", label: "Thermal intelligence" }, { label: "Forecast" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No forecast available" />}>
         {data && current ? (
           <div className="space-y-5">

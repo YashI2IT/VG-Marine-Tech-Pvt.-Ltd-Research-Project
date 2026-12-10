@@ -5,7 +5,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { RecommendationCard } from "@/components/ui/Feedback";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { Button } from "@/components/ui/Button";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { getMaintenanceItem } from "@/services/maintenance";
@@ -24,7 +24,7 @@ export default function MaintenanceDetailPage() {
     <div>
       <PageHeader
         title={`Maintenance · ${vehicleId}`}
-        description="Operational next steps based on demo thermal evidence."
+        description="Operational next steps based on real telemetry evidence."
         crumbs={[
           { href: "/maintenance", label: "Maintenance" },
           { label: vehicleId },
@@ -35,8 +35,7 @@ export default function MaintenanceDetailPage() {
           </Link>
         }
       />
-      <DemoBanner />
-      <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.item} empty={<EmptyState title="No maintenance item" body="This vehicle has no open thermal work order in the demo set." />}>
+      <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.item} empty={<EmptyState title="No maintenance item" body="This vehicle has no open thermal work order registered." />}>
         {data?.item ? (
           <div className="grid gap-5 lg:grid-cols-2">
             <Card>
@@ -53,7 +52,7 @@ export default function MaintenanceDetailPage() {
             <div className="space-y-4">
               <RecommendationCard title="Recommended action" body={data.item.recommendation} />
               <Card>
-                <SectionHeader title="Evidence" kicker="Demo" />
+                <SectionHeader title="Evidence" kicker="Telemetry" />
                 <p className="text-sm text-slate-600">{data.item.evidence}</p>
               </Card>
             </div>

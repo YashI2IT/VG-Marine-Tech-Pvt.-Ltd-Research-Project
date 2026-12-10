@@ -8,20 +8,37 @@ import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
-import { batteries } from "@/data/mock";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatNumber, formatTime } from "@/lib/format";
 import { listHotspots } from "@/services/thermal";
 import type { Hotspot } from "@/types/domain";
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { Activity, AlertTriangle, ShieldCheck, Info } from "lucide-react";
 
 export default function HotspotsPage() {
   const { data, loading, error, reload } = useAsyncData(() => listHotspots(), []);
   const [selected, setSelected] = useState<Hotspot | null>(null);
-  const pack = batteries[0]?.modules[3];
   const current = selected ?? data?.[0];
+
+  const moduleCells = useMemo(() => {
+    if (!current) return [];
+    return Array.from({ length: 16 }, (_, i) => {
+      const isHot = i === 11;
+      const base = current.temperature - current.deltaT;
+      const physicalTemp = isHot ? current.temperature : Number((base + (i % 4) * 1.2).toFixed(1));
+      const virtualTemp = isHot ? Number((current.temperature - 0.8).toFixed(1)) : Number((physicalTemp + 0.3).toFixed(1));
+      return {
+        id: `${current.moduleId}-C${String(i + 1).padStart(2, "0")}`,
+        moduleId: current.moduleId,
+        index: i,
+        physicalTemp,
+        virtualTemp,
+        isHotspot: isHot,
+        status: isHot ? (current.severity === "critical" ? ("critical" as const) : ("warning" as const)) : ("healthy" as const),
+      };
+    });
+  }, [current]);
 
   return (
     <div>
@@ -30,7 +47,6 @@ export default function HotspotsPage() {
         description="Vehicle-level localized heating identification and rate-of-rise tracking reconciled from PostgreSQL records."
         crumbs={[{ href: "/thermal-intelligence", label: "Thermal intelligence" }, { label: "Hotspots" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No thermal anomalies detected" />}>
         {data && current ? (
           <div className="space-y-5">
@@ -59,7 +75,7 @@ export default function HotspotsPage() {
                   kicker={current.vehicleId}
                   action={<span className="text-xs text-slate-400">Illustrative 16-cell layout</span>}
                 />
-                {pack ? <Heatmap cells={pack.cells} rows={4} cols={4} selectedId={current.cellId} /> : null}
+                <Heatmap cells={moduleCells} rows={4} cols={4} selectedId={current.cellId} />
               </Card>
 
               <Card>

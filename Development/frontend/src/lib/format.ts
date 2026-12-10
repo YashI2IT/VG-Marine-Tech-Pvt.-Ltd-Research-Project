@@ -5,6 +5,7 @@ export function formatTime(iso: string) {
   }).format(new Date(iso));
 }
 
-export function formatNumber(n: number, digits = 1) {
-  return n.toFixed(digits);
+export function formatNumber(n: number | null | undefined, digits = 1) {
+  if (n === null || n === undefined || Number.isNaN(Number(n))) return "—";
+  return Number(n).toFixed(digits);
 }

@@ -3,14 +3,18 @@
 import { Card } from "@/components/ui/Card";
 import { DataTable } from "@/components/ui/DataTable";
 import { SearchInput } from "@/components/ui/Form";
+import { InlineBanner } from "@/components/ui/Feedback";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
+import { useActionLock } from "@/hooks/useActionLock";
 import { useAsyncData } from "@/hooks/useAsyncData";
+import { extractApiErrorMessage } from "@/lib/api";
 import { formatTime } from "@/lib/format";
 import { listReports, generateReport } from "@/services/reports";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { useMemo, useState } from "react";
 import type { ReportStatus } from "@/types/domain";
 import { Button } from "@/components/ui/Button";
@@ -25,23 +29,26 @@ function tone(status: ReportStatus) {
 export default function ReportsPage() {
   const { data, loading, error, reload } = useAsyncData(() => listReports(), []);
   const [q, setQ] = useState("");
-  const [generating, setGenerating] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: "success" | "error"; message: string } | null>(null);
+  const { busyKey, run } = useActionLock();
+  const generating = busyKey === "generate-report";
   const router = useRouter();
 
   async function handleGenerate() {
-    try {
-      setGenerating(true);
-      await generateReport({
-        type: "Fleet thermal daily",
-        scope: "Global Fleet Ops",
-        timeWindowHours: 24,
-      });
-      await reload();
-    } catch (err) {
-      console.error("Failed to generate report:", err);
-    } finally {
-      setGenerating(false);
-    }
+    await run("generate-report", async () => {
+      try {
+        setFeedback(null);
+        const created = await generateReport({
+          type: "Fleet thermal daily",
+          scope: "Global Fleet Ops",
+          timeWindowHours: 24,
+        });
+        await reload();
+        setFeedback({ tone: "success", message: `Audit report ${created.id} generated and saved to PostgreSQL.` });
+      } catch (err) {
+        setFeedback({ tone: "error", message: extractApiErrorMessage(err, "Failed to generate audit report.") });
+      }
+    });
   }
 
   const rows = useMemo(
@@ -50,7 +57,7 @@ export default function ReportsPage() {
   );
 
   return (
-    <div>
+    <div className="space-y-4">
       <PageHeader
         title="Reports"
         description="Thermal intelligence & provenance report center backed by real telemetry records."
@@ -68,7 +75,9 @@ export default function ReportsPage() {
           </Button>
         }
       />
-      <DemoBanner />
+      {feedback ? (
+        <InlineBanner tone={feedback.tone} message={feedback.message} onDismiss={() => setFeedback(null)} />
+      ) : null}
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No reports" />}>
         <Card>
           <div className="mb-4">
@@ -79,7 +88,7 @@ export default function ReportsPage() {
             empty="No reports match the search"
             onRowClick={(r) => router.push(`/reports/${r.id}`)}
             columns={[
-              { key: "id", header: "ID", render: (r) => r.id, sortValue: (r) => r.id },
+              { key: "id", header: "ID", render: (r) => <Link href={`/reports/${r.id}`} onClick={(e) => e.stopPropagation()} className="font-mono font-semibold text-blue-600 hover:underline">{r.id}</Link>, sortValue: (r) => r.id },
               { key: "t", header: "Type", render: (r) => r.type },
               { key: "s", header: "Scope", render: (r) => r.scope },
               { key: "d", header: "Generated", render: (r) => formatTime(r.generatedAt), sortValue: (r) => r.generatedAt },

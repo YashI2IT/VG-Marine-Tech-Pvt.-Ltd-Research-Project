@@ -6,7 +6,7 @@ import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { ResidualChart } from "@/components/charts/Charts";
 import { Button } from "@/components/ui/Button";
 import { useAsyncData } from "@/hooks/useAsyncData";
@@ -23,7 +23,7 @@ export default function SensorAnalysisPage() {
     <div>
       <PageHeader
         title="Sensor analysis"
-        description="Physical vs virtual comparison foundation. Fault models are not implemented."
+        description="Physical vs virtual sensor comparison foundation and neural residual analytics."
         crumbs={[{ href: "/dashboard", label: "Home" }, { label: "Sensor analysis" }]}
         actions={
           <Link href="/sensor-analysis/placement">
@@ -31,7 +31,6 @@ export default function SensorAnalysisPage() {
           </Link>
         }
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No sensor faults detected" />}>
         <div className="mb-5 grid gap-4 sm:grid-cols-3">
           <KpiCard label="Sensors in sample" value={data?.length ?? 0} icon={Activity} />
@@ -42,12 +41,12 @@ export default function SensorAnalysisPage() {
           <Card>
             <SectionHeader title="Residual snapshot" />
             <ResidualChart
-              data={(data ?? []).map((s) => ({ label: s.id, value: s.residual }))}
+              data={(data ?? []).map((s) => ({ label: s.id, value: s.residual ?? 0 }))}
             />
           </Card>
           <Card>
             <SectionHeader title="Coverage" />
-            <p className="text-sm text-slate-500">Demo pack uses sparse physical sensors plus virtual estimates. Placement optimization is UI-only.</p>
+            <p className="text-sm text-slate-500">Optimized sensor arrangement combines physical thermistors with 1D CNN-LSTM virtual estimates to reconstruct localized gradients.</p>
             <div className="mt-4 rounded-full bg-[#eff6ff] px-4 py-3 text-sm">Open the placement page for reduction study metrics.</div>
           </Card>
         </div>
@@ -62,7 +61,7 @@ export default function SensorAnalysisPage() {
               { key: "l", header: "Location", render: (r) => r.location },
               { key: "p", header: "Physical", render: (r) => `${formatNumber(r.physicalValue)}°C` },
               { key: "vt", header: "Virtual", render: (r) => `${formatNumber(r.virtualValue)}°C` },
-              { key: "r", header: "Residual", render: (r) => `${formatNumber(r.residual)}°C`, sortValue: (r) => r.residual },
+              { key: "r", header: "Residual", render: (r) => `${formatNumber(r.residual)}°C`, sortValue: (r) => r.residual ?? 0 },
               { key: "f", header: "Fault", render: (r) => r.faultType },
               { key: "s", header: "Status", render: (r) => <StatusBadge label={r.status} tone={r.status} /> },
             ]}

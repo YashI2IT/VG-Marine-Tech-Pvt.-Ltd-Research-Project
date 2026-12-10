@@ -2,11 +2,14 @@
 
 import { Button } from "@/components/ui/Button";
 import { Card, SectionHeader } from "@/components/ui/Card";
+import { InlineBanner } from "@/components/ui/Feedback";
 import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
+import { useActionLock } from "@/hooks/useActionLock";
 import { useAsyncData } from "@/hooks/useAsyncData";
+import { extractApiErrorMessage } from "@/lib/api";
 import { getAdminMaintenance, runMaintenanceDiagnostics } from "@/services/admin";
 import {
   AlertTriangle,
@@ -25,7 +28,9 @@ import { useState } from "react";
 
 export default function AdminMaintenancePage() {
   const { data, loading, error, reload } = useAsyncData(() => getAdminMaintenance(), []);
+  const { run } = useActionLock();
   const [runningDiag, setRunningDiag] = useState(false);
+  const [diagError, setDiagError] = useState<string | null>(null);
   const [diagResults, setDiagResults] = useState<{
     success: boolean;
     message: string;
@@ -33,17 +38,20 @@ export default function AdminMaintenancePage() {
   } | null>(null);
 
   async function triggerDiagnostics() {
-    setRunningDiag(true);
-    setDiagResults(null);
-    try {
-      const resp = await runMaintenanceDiagnostics();
-      setDiagResults(resp);
-      reload();
-    } catch (err: any) {
-      alert("Failed to execute live system diagnostics: " + (err.response?.data?.error || err.message));
-    } finally {
-      setRunningDiag(false);
-    }
+    await run("admin-diagnostics", async () => {
+      setRunningDiag(true);
+      setDiagError(null);
+      setDiagResults(null);
+      try {
+        const resp = await runMaintenanceDiagnostics();
+        setDiagResults(resp);
+        await reload();
+      } catch (err) {
+        setDiagError(extractApiErrorMessage(err, "Failed to execute live system diagnostics."));
+      } finally {
+        setRunningDiag(false);
+      }
+    });
   }
 
   return (
@@ -53,7 +61,6 @@ export default function AdminMaintenancePage() {
           title="Fleet & Infrastructure Maintenance"
           description="Central operations for fleet battery work orders, physical-to-virtual sensor calibrations, and system node health."
           crumbs={[
-            { href: "/admin", label: "Admin Hub" },
             { href: "/admin", label: "Admin Hub" },
             { label: "Maintenance" },
           ]}
@@ -67,6 +74,10 @@ export default function AdminMaintenancePage() {
           {runningDiag ? "Probing 4 Microservices…" : "Run Live System Diagnostics"}
         </Button>
       </div>
+
+      {diagError && (
+        <InlineBanner tone="error" message={diagError} onDismiss={() => setDiagError(null)} />
+      )}
 
       {diagResults && (
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">

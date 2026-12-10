@@ -6,14 +6,16 @@ import { DataTable } from "@/components/ui/DataTable";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
-import { formatTime } from "@/lib/format";
-import { listSensors } from "@/services/thermal";
-import { Info, ShieldCheck } from "lucide-react";
+import { formatNumber, formatTime } from "@/lib/format";
+import { getSensorsReport } from "@/services/thermal";
+import { Info } from "lucide-react";
 
 export default function SensorHealthPage() {
-  const { data, loading, error, reload } = useAsyncData(() => listSensors(), []);
+  const { data: report, loading, error, reload } = useAsyncData(() => getSensorsReport(), []);
+  const data = report?.sensors;
+  const residualHistory = report?.residualHistory ?? [];
   const selected = data?.[0];
 
   return (
@@ -23,7 +25,6 @@ export default function SensorHealthPage() {
         description="Physical sensor quality checks, out-of-distribution detection, and virtual-to-reference temperature residual tracking."
         crumbs={[{ href: "/thermal-intelligence", label: "Thermal intelligence" }, { label: "Sensors" }]}
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No sensor telemetry available" />}>
         {data && selected ? (
           <div className="space-y-5">
@@ -41,13 +42,13 @@ export default function SensorHealthPage() {
             <div className="grid gap-5 lg:grid-cols-2">
               <Card>
                 <SectionHeader title="Residual tracking snapshot" kicker="Virtual vs Physical Reference" />
-                <TrendChart
-                  data={[-0.4, -0.8, -1.2, -1.0, -1.18, selected.residual !== null ? selected.residual : -1.18].map((v, i) => ({
-                    label: `Frame ${i + 1}`,
-                    value: v,
-                  }))}
-                  unit="°C"
-                />
+                {residualHistory.length > 0 ? (
+                  <TrendChart data={residualHistory} unit="°C" />
+                ) : (
+                  <div className="flex h-48 items-center justify-center rounded-2xl bg-slate-50 text-xs text-slate-400">
+                    No supervised residual samples available yet. Run dataset replay to record reference residuals.
+                  </div>
+                )}
               </Card>
 
               <Card>
@@ -56,10 +57,12 @@ export default function SensorHealthPage() {
                   <p><span className="font-medium text-slate-500">Location:</span> {selected.location}</p>
                   <p><span className="font-medium text-slate-500">Associated Vehicle:</span> {selected.vehicleId}</p>
                   <p>
-                    <span className="font-medium text-slate-500">Physical Ambient / Chamber:</span> {selected.physicalValue}°C
+                    <span className="font-medium text-slate-500">Physical Ambient / Chamber:</span>{" "}
+                    {selected.physicalValue != null ? `${formatNumber(selected.physicalValue, 1)}°C` : "N/A"}
                   </p>
                   <p>
-                    <span className="font-medium text-slate-500">CNN-LSTM Virtual Estimate:</span> {selected.virtualValue}°C
+                    <span className="font-medium text-slate-500">CNN-LSTM Virtual Estimate:</span>{" "}
+                    {selected.virtualValue != null ? `${formatNumber(selected.virtualValue, 2)}°C` : "N/A"}
                   </p>
                   <p>
                     <span className="font-medium text-slate-500">Computed Residual:</span>{" "}
@@ -82,8 +85,8 @@ export default function SensorHealthPage() {
                   { key: "id", header: "Sensor Node", render: (r) => r.id, sortValue: (r) => r.id },
                   { key: "v", header: "Vehicle", render: (r) => r.vehicleId },
                   { key: "loc", header: "Node Location", render: (r) => r.location },
-                  { key: "p", header: "Measured Ambient", render: (r) => `${r.physicalValue}°C` },
-                  { key: "vt", header: "Virtual Core (Est.)", render: (r) => `${r.virtualValue}°C` },
+                  { key: "p", header: "Measured Ambient", render: (r) => (r.physicalValue != null ? `${formatNumber(r.physicalValue, 1)}°C` : "N/A") },
+                  { key: "vt", header: "Virtual Core (Est.)", render: (r) => (r.virtualValue != null ? `${formatNumber(r.virtualValue, 2)}°C` : "N/A") },
                   {
                     key: "r",
                     header: "Residual (Ref - Est)",

@@ -8,7 +8,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { RecommendationCard, Timeline } from "@/components/ui/Feedback";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { formatNumber, formatTime } from "@/lib/format";
 import { getBatteryByVehicle } from "@/services/batteries";
@@ -66,7 +66,6 @@ export default function VehicleDetailPage() {
           ) : null
         }
       />
-      <DemoBanner />
       <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !v} empty={<EmptyState title="Vehicle not found" />}>
         {v ? (
           <div className="space-y-5">

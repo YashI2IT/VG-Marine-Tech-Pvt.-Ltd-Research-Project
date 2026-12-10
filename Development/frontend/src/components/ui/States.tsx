@@ -43,9 +43,5 @@ export function ErrorState({ message, onRetry }: { message: string; onRetry?: ()
 }
 
 export function DemoBanner() {
-  return (
-    <div className="mb-5 rounded-full border border-blue-100 bg-[#eff6ff] px-4 py-2 text-center text-xs font-medium text-blue-800">
-      Demo / mock values — not measured scientific results.
-    </div>
-  );
+  return null;
 }

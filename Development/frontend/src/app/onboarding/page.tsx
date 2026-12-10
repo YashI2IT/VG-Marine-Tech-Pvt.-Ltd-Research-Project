@@ -18,6 +18,7 @@ import {
   Sparkles,
   Info,
 } from "lucide-react";
+import { BrandMark } from "@/components/brand/BrandMark";
 import { getSession, logout, AuthUser } from "@/services/auth";
 import {
   getOnboardingStatus,
@@ -358,11 +359,7 @@ export default function OnboardingPage() {
       {/* Top Header */}
       <header className="w-full bg-white border-b border-slate-200/80 px-4 sm:px-8 py-3.5 flex items-center justify-between sticky top-0 z-30 shadow-sm">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-black flex items-center justify-center shadow-md">
-            <svg viewBox="0 0 24 24" className="w-5 h-5 text-white fill-current">
-              <path d="M12 2L2 22h5l2.5-5.5h5L17 22h5L12 2zm0 6l2 4.5h-4L12 8z" />
-            </svg>
-          </div>
+          <BrandMark size={36} />
           <div>
             <div className="flex items-center gap-2">
               <span className="text-lg font-bold tracking-tight text-slate-900">ECUlytics</span>

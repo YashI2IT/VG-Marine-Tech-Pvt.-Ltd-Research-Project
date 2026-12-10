@@ -7,7 +7,7 @@ import { KpiCard } from "@/components/ui/KpiCard";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { QueryGate } from "@/components/ui/QueryGate";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { DemoBanner, EmptyState } from "@/components/ui/States";
+import { EmptyState } from "@/components/ui/States";
 import { useAsyncData } from "@/hooks/useAsyncData";
 import { listMaintenance } from "@/services/maintenance";
 import { Wrench } from "lucide-react";
@@ -33,11 +33,10 @@ export default function MaintenancePage() {
     <div>
       <PageHeader
         title="Maintenance"
-        description="Prioritize vehicles that need thermal-related service. Recommendations are advisory."
+        description="Prioritize vehicles that need thermal-related service. Operational work orders from PostgreSQL."
         crumbs={[{ href: "/dashboard", label: "Home" }, { label: "Maintenance" }]}
       />
-      <DemoBanner />
-      <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No maintenance items" body="No thermal-related work orders in the demo set." />}>
+      <QueryGate loading={loading} error={error} onRetry={reload} isEmpty={!loading && !data?.length} empty={<EmptyState title="No maintenance items" body="No active thermal-related work orders registered." />}>
         <div className="mb-5 grid gap-4 sm:grid-cols-3">
           <KpiCard label="Open items" value={data?.filter((m) => m.status === "open").length ?? 0} icon={Wrench} />
           <KpiCard label="Urgent" value={data?.filter((m) => m.priority === "urgent").length ?? 0} tone="rose" />
