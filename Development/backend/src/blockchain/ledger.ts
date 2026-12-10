@@ -16,7 +16,7 @@ import * as grpc from "@grpc/grpc-js";
 import { connect, Contract, Network, Gateway, Identity, Signer, signers } from "@hyperledger/fabric-gateway";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, count } from "drizzle-orm";
 import { MerkleProofStep, MerkleTree } from "../provenance/merkle";
 
 export type ProvenanceLifecycleState =
@@ -71,6 +71,7 @@ export class FabricLedgerGateway {
   private gateway: Gateway | null = null;
   private contract: Contract | null = null;
   private grpcClient: grpc.Client | null = null;
+  private initPromise: Promise<boolean> | null = null;
 
   constructor() {
     if (this.isLiveNetwork) {
@@ -103,9 +104,22 @@ export class FabricLedgerGateway {
    * Initialize genuine Fabric Gateway client connection using @hyperledger/fabric-gateway and @grpc/grpc-js
    */
   public async initFabricGateway(force: boolean = false): Promise<boolean> {
-    if (!force && Date.now() - this.lastInitAttemptTime < 60000) {
-      return false;
+    if (this.initPromise) {
+      return await this.initPromise;
     }
+    if (!force && this.lastInitAttemptTime > 0 && Date.now() - this.lastInitAttemptTime < 60000) {
+      return Boolean(this.contract);
+    }
+
+    this.initPromise = this._doInitFabricGateway();
+    try {
+      return await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async _doInitFabricGateway(): Promise<boolean> {
     this.lastInitAttemptTime = Date.now();
 
     try {
@@ -138,9 +152,9 @@ export class FabricLedgerGateway {
       const client = new grpc.Client(this.peerEndpoint, grpcCredentials, clientOptions);
       this.grpcClient = client;
 
-      // Check gRPC channel readiness with strict 3000ms deadline
+      // Check gRPC channel readiness with bounded 800ms deadline
       await new Promise<void>((resolve, reject) => {
-        client.waitForReady(Date.now() + 3000, (err) => {
+        client.waitForReady(Date.now() + 800, (err) => {
           if (err) return reject(err);
           resolve();
         });
@@ -657,11 +671,11 @@ export class FabricLedgerGateway {
    */
   public async getStatus() {
     const countRes = await db
-      .select({ count: schema.ledgerAnchors.id })
+      .select({ n: count() })
       .from(schema.ledgerAnchors);
 
     if (this.isLiveNetwork && !this.contract) {
-      await this.initFabricGateway(true);
+      await this.initFabricGateway(false);
     }
 
     const isLive = Boolean(this.contract);
@@ -692,7 +706,7 @@ export class FabricLedgerGateway {
         : this.isLiveNetwork
         ? `FABRIC_PEER_ENDPOINT configured ('${this.peerEndpoint}') but peer is offline. Safely operating via PostgreSQL RFC 6962 ledger adapter.`
         : "PostgreSQL-backed RFC 6962 local ledger adapter. No live Fabric peer network running.",
-      totalAnchoredBatches: countRes.length,
+      totalAnchoredBatches: Number(countRes[0]?.n ?? 0),
       endorsementPolicy: isLive ? "2-of-2-Orgs (Org1MSP, Org2MSP)" : "local-adapter-only",
       lastVerifiedTxId: this.lastVerifiedTxId,
       lastError: this.lastError,

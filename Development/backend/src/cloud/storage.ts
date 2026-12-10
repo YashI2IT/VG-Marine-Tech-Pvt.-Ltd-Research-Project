@@ -205,7 +205,7 @@ export class CloudStorageAdapter {
       } catch (err: any) {
         clearTimeout(timeoutId);
         const isAbort = err.name === "AbortError";
-        const reason = isAbort ? "Request timed out after 6000ms" : err.message;
+        const reason = isAbort ? "Request timed out after 3000ms" : err.message;
         this.lastError = reason;
 
         if (this.storageMode === "s3") {

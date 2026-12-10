@@ -94,10 +94,11 @@ export class RazorpayBillingService {
   private lastProviderError: string | null = null;
 
   constructor() {
-    this.keyId = process.env.RAZORPAY_KEY_ID || "rzp_test_dev_mode_trustsense";
-    this.keySecret = process.env.RAZORPAY_KEY_SECRET || "dev_secret_trustsense_bms_2026";
-    this.webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || "dev_webhook_secret_2026";
-    this.isTestMode = !process.env.RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID.startsWith("rzp_test_");
+    const isProd = process.env.NODE_ENV === "production";
+    this.keyId = process.env.RAZORPAY_KEY_ID || (isProd ? "" : "rzp_test_dev_mode_trustsense");
+    this.keySecret = process.env.RAZORPAY_KEY_SECRET || (isProd ? "" : "dev_secret_trustsense_bms_2026");
+    this.webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || (isProd ? "" : "dev_webhook_secret_2026");
+    this.isTestMode = !this.keyId || this.keyId.startsWith("rzp_test_");
     if (this.isConfigured()) {
       try {
         this.razorpayInstance = new Razorpay({

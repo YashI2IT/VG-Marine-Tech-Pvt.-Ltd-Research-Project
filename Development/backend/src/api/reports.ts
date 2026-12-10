@@ -1,18 +1,19 @@
 import { Router, Request, Response } from "express";
 import { z } from "zod";
-import { eq, desc, count, sql } from "drizzle-orm";
+import { eq, desc, count } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { requireAuth } from "../middleware/auth";
+import { requireAuth, AuthenticatedRequest } from "../middleware/auth";
+import { REPORT_TYPES, WORKSPACE_NAME_REGEX } from "../constants/domain";
+import { sanitizeCsvCell, safeFilename } from "../middleware/security";
+import { writeAuditLog } from "../utils/audit";
 
 const router = Router();
-
-// Protect all reports endpoints with authentication
 router.use(requireAuth);
 
 const generateReportSchema = z.object({
-  type: z.enum(["Fleet thermal daily", "Hotspot evidence pack", "Telemetry provenance audit"]).default("Fleet thermal daily"),
-  scope: z.string().default("Global Fleet Ops"),
+  type: z.enum(REPORT_TYPES).default("Fleet thermal daily"),
+  scope: z.string().trim().regex(WORKSPACE_NAME_REGEX, "Report scope must be valid text (2-120 chars)").default("Global Fleet Ops"),
   timeWindowHours: z.number().min(1).max(720).default(24),
 });
 
@@ -30,21 +31,17 @@ function formatReport(r: typeof schema.reports.$inferSelect) {
   };
 }
 
-// 1. GET /api/reports - List all reports
+// 1. GET /api/reports - List reports strictly scoped by tenant
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const user = (req as any).user;
-    let query = db
+    const user = (req as AuthenticatedRequest).user!;
+    const reportsList = await db
       .select()
       .from(schema.reports)
+      .where(user.role === "admin" ? undefined : eq(schema.reports.tenantId, user.tenantId || 1))
       .orderBy(desc(schema.reports.generatedAt));
 
-    const allReports = await query;
-    const filtered = (user?.role !== "admin" && user?.tenantId)
-      ? allReports.filter((r) => !r.tenantId || r.tenantId === user.tenantId)
-      : allReports;
-
-    res.json(filtered.map(formatReport));
+    res.json(reportsList.map(formatReport));
   } catch (err) {
     console.error("Error fetching reports:", err);
     res.status(500).json({ error: "Failed to load reports from database" });
@@ -65,8 +62,8 @@ router.get("/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: `Report '${reportId}' not found` });
     }
 
-    const user = (req as any).user;
-    if (user && user.role !== "admin" && report.tenantId && user.tenantId && report.tenantId !== user.tenantId) {
+    const user = (req as AuthenticatedRequest).user!;
+    if (user.role !== "admin" && report.tenantId !== (user.tenantId || 1)) {
       return res.status(403).json({ error: "Forbidden: Access denied to report from another tenant" });
     }
 
@@ -93,19 +90,23 @@ router.post("/generate", async (req: Request, res: Response) => {
     const now = new Date();
     const startTime = new Date(now.getTime() - timeWindowHours * 60 * 60 * 1000);
 
-    // Query real counts and aggregates from PostgreSQL
-    const [vehiclesList, telCountRes, predCountRes, quarantinedRes, anchorCountRes] = await Promise.all([
-      db.select().from(schema.vehicles),
-      db.select({ count: count() }).from(schema.telemetryRecords),
-      db.select({ count: count() }).from(schema.predictionRecords),
-      db.select({ count: count() }).from(schema.quarantinedRecords),
-      db.select({ count: count() }).from(schema.ledgerAnchors),
+    const user = (req as AuthenticatedRequest).user!;
+    const tenantId = user.tenantId || 1;
+    const isAdmin = user.role === "admin";
+
+    // Query real counts and aggregates strictly scoped by tenant
+    const [vehiclesList, telCountRes, predCountRes, quarantinedRes, batchesCountRes] = await Promise.all([
+      db.select().from(schema.vehicles).where(isAdmin ? undefined : eq(schema.vehicles.tenantId, tenantId)),
+      db.select({ count: count() }).from(schema.telemetryRecords).where(isAdmin ? undefined : eq(schema.telemetryRecords.tenantId, tenantId)),
+      db.select({ count: count() }).from(schema.predictionRecords).where(isAdmin ? undefined : eq(schema.predictionRecords.tenantId, tenantId)),
+      db.select({ count: count() }).from(schema.quarantinedRecords).where(isAdmin ? undefined : eq(schema.quarantinedRecords.tenantId, tenantId)),
+      db.select({ count: count() }).from(schema.merkleBatches).where(isAdmin ? undefined : eq(schema.merkleBatches.tenantId, tenantId)),
     ]);
 
     const totalTelemetry = Number(telCountRes[0]?.count ?? 0);
     const totalPredictions = Number(predCountRes[0]?.count ?? 0);
     const totalQuarantined = Number(quarantinedRes[0]?.count ?? 0);
-    const totalAnchors = Number(anchorCountRes[0]?.count ?? 0);
+    const totalAnchors = Number(batchesCountRes[0]?.count ?? 0);
 
     const healthyVehicles = vehiclesList.filter((v: any) => v.status === "healthy").length;
     const warningVehicles = vehiclesList.filter((v: any) => v.status === "warning" || v.status === "watch").length;
@@ -148,7 +149,7 @@ router.post("/generate", async (req: Request, res: Response) => {
       .insert(schema.reports)
       .values({
         id: reportId,
-        tenantId: (req as any).user?.tenantId || 1,
+        tenantId,
         type,
         scope,
         status: "ready",
@@ -159,6 +160,16 @@ router.post("/generate", async (req: Request, res: Response) => {
         generatedAt: now,
       })
       .returning();
+
+    void writeAuditLog({
+      tenantId,
+      entityType: "report",
+      entityId: created.id,
+      actionType: "REPORT_GENERATED",
+      performedBy: user.id,
+      performedByName: user.name || user.email,
+      description: `Generated '${type}' audit report (${created.id}).`,
+    });
 
     res.status(201).json(formatReport(created));
   } catch (err) {
@@ -183,20 +194,31 @@ router.get("/:id/export", async (req: Request, res: Response) => {
       return res.status(404).json({ error: `Report '${reportId}' not found` });
     }
 
-    const user = (req as any).user;
-    if (user && user.role !== "admin" && report.tenantId && user.tenantId && report.tenantId !== user.tenantId) {
+    const user = (req as AuthenticatedRequest).user!;
+    if (user.role !== "admin" && report.tenantId !== (user.tenantId || 1)) {
       return res.status(403).json({ error: "Forbidden: Access denied to export report from another tenant" });
     }
 
     if (format === "csv") {
-      // Export as CSV
+      // Export as CSV with formula-injection neutralization and sanitized filename
       const rows: string[] = [
         "Report ID,Type,Scope,Generated At,Status,Reference,Record Count,Summary",
-        `"${report.id}","${report.type}","${report.scope}","${report.generatedAt?.toISOString()}","${report.status}","${report.reference}","${report.recordCount}","${report.summary.replace(/"/g, '""')}"`,
+        [
+          report.id,
+          report.type,
+          report.scope,
+          report.generatedAt?.toISOString() ?? "",
+          report.status,
+          report.reference,
+          report.recordCount,
+          report.summary,
+        ]
+          .map(sanitizeCsvCell)
+          .join(","),
       ];
 
-      res.setHeader("Content-Type", "text/csv");
-      res.setHeader("Content-Disposition", `attachment; filename="${report.id}.csv"`);
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeFilename(report.id)}.csv"`);
       return res.send(rows.join("\n"));
     }
 
@@ -216,7 +238,7 @@ router.get("/:id/export", async (req: Request, res: Response) => {
     };
 
     res.setHeader("Content-Type", "application/json");
-    res.setHeader("Content-Disposition", `attachment; filename="${report.id}.json"`);
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFilename(report.id)}.json"`);
     res.json(payload);
   } catch (err) {
     console.error("Error exporting report:", err);

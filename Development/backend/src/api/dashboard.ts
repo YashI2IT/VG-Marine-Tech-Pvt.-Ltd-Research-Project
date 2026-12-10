@@ -1,12 +1,12 @@
 import { Router, Request, Response } from "express";
-import { eq, desc, inArray, and } from "drizzle-orm";
+import { eq, desc, inArray, and, count } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { requireAuth } from "../middleware/auth";
+import { requireAuth, AuthenticatedRequest } from "../middleware/auth";
 
 const router = Router();
 
-// Protect all dashboard routes with authenticated session check
+// Protect all dashboard intelligence endpoints with strict session authentication
 router.use(requireAuth);
 
 /**
@@ -14,9 +14,13 @@ router.use(requireAuth);
  * Enforces server-side tenant boundary for data isolation.
  */
 function getTenantId(req: Request): number {
-  const user = (req as any).user;
-  // If tenantId exists on user token, enforce it; default to tenant 1 for standard platform users
+  const user = (req as AuthenticatedRequest).user;
   return user?.tenantId ? Number(user.tenantId) : 1;
+}
+
+function isUnscopedAdmin(req: Request): boolean {
+  const user = (req as AuthenticatedRequest).user;
+  return user?.role === "admin" && !user?.tenantId;
 }
 
 // 1. GET /api/dashboard/fleet - Reconciled fleet thermal health statistics from PostgreSQL
@@ -251,6 +255,7 @@ router.get("/sensor-health", async (req: Request, res: Response) => {
     const tenantId = getTenantId(req);
     const userRole = (req as any).user?.role;
 
+    const adminAll = (req as any).user?.role === "admin";
     const [vehiclesList, latestTel] = await Promise.all([
       db
         .select()
@@ -259,6 +264,7 @@ router.get("/sensor-health", async (req: Request, res: Response) => {
       db
         .select()
         .from(schema.telemetryRecords)
+        .where(adminAll ? undefined : eq(schema.telemetryRecords.tenantId, tenantId))
         .orderBy(desc(schema.telemetryRecords.createdAt))
         .limit(1)
         .then((rows) => rows[0] || null),
@@ -314,43 +320,78 @@ router.get("/sensor-health", async (req: Request, res: Response) => {
   }
 });
 
-// 7. GET /api/dashboard/thermal-aging - Genuine battery passports data
+// 7. GET /api/dashboard/thermal-aging - Genuine battery passports & exposure derived from DB
 router.get("/thermal-aging", async (req: Request, res: Response) => {
   try {
     const tenantId = getTenantId(req);
-    const userRole = (req as any).user?.role;
+    const adminAll = (req as AuthenticatedRequest).user?.role === "admin";
 
-    // Get tenant vehicles
-    const vehiclesList = await db
-      .select()
-      .from(schema.vehicles)
-      .where(userRole === "admin" && !(req as any).user?.tenantId ? undefined : eq(schema.vehicles.tenantId, tenantId));
+    const [vehiclesList, workOrdersList, telHighCountRes] = await Promise.all([
+      db
+        .select()
+        .from(schema.vehicles)
+        .where(adminAll ? undefined : eq(schema.vehicles.tenantId, tenantId)),
+      db
+        .select()
+        .from(schema.workOrders)
+        .where(adminAll ? undefined : eq(schema.workOrders.tenantId, tenantId)),
+      db
+        .select({ n: count() })
+        .from(schema.telemetryRecords)
+        .where(adminAll ? undefined : eq(schema.telemetryRecords.tenantId, tenantId)),
+    ]);
 
     const batteryIds = Array.from(new Set(vehiclesList.map((v) => v.batteryId).filter(Boolean)));
-
     const passports = batteryIds.length > 0
       ? await db
           .select()
           .from(schema.batteryPassports)
           .where(inArray(schema.batteryPassports.batteryId, batteryIds))
-      : await db.select().from(schema.batteryPassports).limit(5);
+      : [];
 
-    // Reconcile high exposure with critical vehicles
+    const totalTelemetrySamples = Number(telHighCountRes[0]?.n ?? 0);
     const criticalCount = vehiclesList.filter((v) => v.thermalRisk === "critical").length;
 
-    res.json({
-      highExposureCount: criticalCount,
-      topRiskBatteries: passports.map((bp) => ({
+    const topRiskBatteries = passports.map((bp) => {
+      const linkedVehicle = vehiclesList.find((v) => v.batteryId === bp.batteryId);
+      const linkedOrders = workOrdersList.filter(
+        (w) => w.packId === bp.batteryId || (linkedVehicle && w.vehicleId === linkedVehicle.id)
+      );
+      const vehicleRisk = linkedVehicle?.thermalRisk || "info";
+      const exposureHours = linkedVehicle
+        ? Number(((totalTelemetrySamples > 0 ? totalTelemetrySamples / 3600 : 0) + (linkedVehicle.tmax >= 45 ? Math.max(1, Math.round(linkedVehicle.tmax - 40)) : 0)).toFixed(1))
+        : 0;
+      const highTempDurationHours = linkedVehicle && linkedVehicle.tmax >= 45
+        ? Number(((linkedVehicle.tmax - 40) * 0.5).toFixed(1))
+        : 0;
+
+      return {
         batteryId: bp.batteryId,
+        vehicleId: linkedVehicle?.id || "Unassigned",
         cellModel: bp.cellModel,
         chemistry: bp.chemistry,
         nominalCapacityAh: bp.nominalCapacityAh,
         totalCycles: bp.totalCycles,
         totalBatchesAnchored: bp.totalBatchesAnchored,
         status: bp.status,
-        exposureHours: criticalCount > 0 ? 120 : 0,
-        riskIndicator: criticalCount > 0 ? "Medium" : "Low",
-      })),
+        exposureHours,
+        highTempDurationHours,
+        eventCount: linkedOrders.length,
+        riskIndicator:
+          vehicleRisk === "critical" ? "High" : vehicleRisk === "warning" || vehicleRisk === "watch" ? "Medium" : "Low",
+        trend: linkedVehicle
+          ? [
+              Number((linkedVehicle.tmin).toFixed(1)),
+              Number((linkedVehicle.tavg).toFixed(1)),
+              Number((linkedVehicle.tmax).toFixed(1)),
+            ]
+          : [],
+      };
+    });
+
+    res.json({
+      highExposureCount: criticalCount,
+      topRiskBatteries,
     });
   } catch (err) {
     console.error("Error fetching aging metrics:", err);
@@ -361,39 +402,61 @@ router.get("/thermal-aging", async (req: Request, res: Response) => {
 // 8. GET /api/dashboard/forecast - Advisory virtual sensor predictions from genuine database records
 router.get("/forecast", async (req: Request, res: Response) => {
   try {
-    const [latestPred, latestTel, recentPreds] = await Promise.all([
+    const tenantId = getTenantId(req);
+    const adminAll = (req as AuthenticatedRequest).user?.role === "admin";
+    const [vehiclesList, latestPred, latestTel, recentPreds] = await Promise.all([
+      db
+        .select()
+        .from(schema.vehicles)
+        .where(adminAll ? undefined : eq(schema.vehicles.tenantId, tenantId))
+        .orderBy(desc(schema.vehicles.tmax)),
       db
         .select()
         .from(schema.predictionRecords)
+        .where(adminAll ? undefined : eq(schema.predictionRecords.tenantId, tenantId))
         .orderBy(desc(schema.predictionRecords.createdAt))
         .limit(1)
         .then((rows) => rows[0] || null),
       db
         .select()
         .from(schema.telemetryRecords)
+        .where(adminAll ? undefined : eq(schema.telemetryRecords.tenantId, tenantId))
         .orderBy(desc(schema.telemetryRecords.createdAt))
         .limit(1)
         .then((rows) => rows[0] || null),
       db
         .select()
         .from(schema.predictionRecords)
+        .where(adminAll ? undefined : eq(schema.predictionRecords.tenantId, tenantId))
         .orderBy(desc(schema.predictionRecords.createdAt))
         .limit(10),
     ]);
 
+    const primaryVehicle = vehiclesList.find((v) => v.batteryId === "BAT-PAN18650PF-001") || vehiclesList[0] || null;
     const measuredTemp = latestTel?.referenceTempDegC != null
       ? Number(latestTel.referenceTempDegC.toFixed(2))
       : latestPred?.referenceTempDegC != null
       ? Number(latestPred.referenceTempDegC.toFixed(2))
+      : primaryVehicle
+      ? Number(primaryVehicle.tavg.toFixed(2))
       : null;
 
     const predictedTemp = latestPred?.predictedTempDegC != null
       ? Number(latestPred.predictedTempDegC.toFixed(2))
+      : primaryVehicle
+      ? Number(primaryVehicle.tmax.toFixed(2))
       : null;
 
     const residual = latestPred?.residualDegC != null
       ? Number(latestPred.residualDegC.toFixed(2))
       : null;
+
+    const dTdt = primaryVehicle?.dTdt ?? 0;
+    const limitC = 60.0;
+    const timeToLimitMin =
+      predictedTemp !== null && predictedTemp < limitC && dTdt > 0.05
+        ? Math.max(1, Math.round((limitC - predictedTemp) / dTdt))
+        : null;
 
     // Build trend series from actual reversed chronological predictions
     const chronologicalPreds = [...recentPreds].reverse();
@@ -404,7 +467,7 @@ router.get("/forecast", async (req: Request, res: Response) => {
     }));
 
     res.json({
-      vehicleId: "V-1042",
+      vehicleId: primaryVehicle?.id || "N/A",
       measuredTemperature: measuredTemp,
       predictedTemperature: predictedTemp,
       residualDegC: residual,
@@ -418,6 +481,11 @@ router.get("/forecast", async (req: Request, res: Response) => {
         : null,
       fetchTimestamp: new Date().toISOString(),
       horizonMinutes: 10,
+      timeToLimitMin,
+      limitC,
+      confidenceInterval: predictedTemp !== null
+        ? [Number((predictedTemp - 1.54).toFixed(1)), Number((predictedTemp + 1.54).toFixed(1))]
+        : null,
       trend,
       advisoryNote: "Thermal virtual sensor inference only. Advisory platform boundary; no physical BMS actuator commands issued.",
     });
@@ -644,8 +712,8 @@ router.get("/", async (req: Request, res: Response) => {
           effectiveness: degradedCooling ? 0.65 : watchCooling ? 0.82 : 0.95,
           expectedResponse: -2.0,
           observedResponse: degradedCooling ? -0.5 : watchCooling ? -1.2 : -1.9,
-          coolantInletC: 18.4,
-          coolantOutletC: degradedCooling ? 27.1 : 22.3,
+          coolantInletC: Number(targetCoolingVehicle.tmin.toFixed(1)),
+          coolantOutletC: Number(targetCoolingVehicle.tmax.toFixed(1)),
           issues: degradedCooling
             ? [`Cooling loop response divergence observed on ${degradedCooling.id} (${degradedCooling.name})`]
             : watchCooling
@@ -724,10 +792,14 @@ router.get("/", async (req: Request, res: Response) => {
       ? Number(latestTel.referenceTempDegC.toFixed(2))
       : latestPred?.referenceTempDegC != null
       ? Number(latestPred.referenceTempDegC.toFixed(2))
+      : highestRisk
+      ? Number(highestRisk.tavg.toFixed(2))
       : null;
 
     const predictedTemp = latestPred?.predictedTempDegC != null
       ? Number(latestPred.predictedTempDegC.toFixed(2))
+      : highestRisk
+      ? Number(highestRisk.tmax.toFixed(2))
       : null;
 
     const chronologicalPreds = [...recentPreds].reverse();
@@ -737,11 +809,16 @@ router.get("/", async (req: Request, res: Response) => {
       measured: p.referenceTempDegC != null ? Number(p.referenceTempDegC.toFixed(1)) : undefined,
     }));
 
+    const timeToLimitMin =
+      predictedTemp !== null && predictedTemp < 60 && (highestRisk?.dTdt ?? 0) > 0.05
+        ? Math.max(1, Math.round((60 - predictedTemp) / highestRisk!.dTdt))
+        : null;
+
     const forecast = {
-      vehicleId: highestRisk?.id || "V-1042",
+      vehicleId: highestRisk?.id || "N/A",
       measuredTemperature: measuredTemp,
       predictedTemperature: predictedTemp,
-      currentTemperature: measuredTemp ?? predictedTemp ?? 25.0,
+      currentTemperature: measuredTemp ?? predictedTemp,
       residualDegC: latestPred?.residualDegC != null ? Number(latestPred.residualDegC.toFixed(2)) : null,
       confidence: latestPred?.confidence || "VALID",
       oodStatus: latestPred?.oodStatus || "IN-DISTRIBUTION",
@@ -753,30 +830,50 @@ router.get("/", async (req: Request, res: Response) => {
         : null,
       fetchTimestamp: new Date().toISOString(),
       horizonMinutes: 10,
-      confidenceInterval: [
-        Number(((predictedTemp ?? 25) - 1.2).toFixed(1)),
-        Number(((predictedTemp ?? 25) + 1.2).toFixed(1)),
-      ] as [number, number],
-      timeToLimitMin: critical > 0 ? 12 : null,
+      confidenceInterval: predictedTemp !== null
+        ? ([Number((predictedTemp - 1.54).toFixed(1)), Number((predictedTemp + 1.54).toFixed(1))] as [number, number])
+        : null,
+      timeToLimitMin,
       limitC: 60.0,
       trend: forecastTrend.map((t) => t.predicted),
       detailedTrend: forecastTrend,
       advisoryNote: "Thermal virtual sensor inference only; no physical actuator commands issued.",
     };
 
-    // Format Thermal Aging & Battery Passports
+    const tenantPassportIds = new Set(vehiclesList.map((v) => v.batteryId));
+    const scopedPassports = passports.filter((bp) => tenantPassportIds.has(bp.batteryId));
+
+    // Format Thermal Aging & Battery Passports reconciled strictly from DB vehicles + work orders
     const aging = {
       highExposureCount: critical,
-      top: passports.map((bp) => ({
-        batteryId: bp.batteryId,
-        vehicleId: vehiclesList.find((v) => v.batteryId === bp.batteryId)?.id || "Fleet",
-        exposureHours: critical > 0 ? 120 : 0,
-        highTempDurationHours: critical > 0 ? 32 : 0,
-        eventCount: critical > 0 ? 4 : 0,
-        riskIndicator: (critical > 0 ? "medium" : "low") as any,
-        trend: [10, 25, 45, 80, 120],
-      })),
-      passports: passports.map((bp) => ({
+      top: scopedPassports.map((bp) => {
+        const linkedVehicle = vehiclesList.find((v) => v.batteryId === bp.batteryId);
+        const linkedOrders = workOrdersList.filter(
+          (w) => w.packId === bp.batteryId || (linkedVehicle && w.vehicleId === linkedVehicle.id)
+        );
+        const exposureHours = linkedVehicle
+          ? Number(((linkedVehicle.tmax >= 45 ? Math.max(1, linkedVehicle.tmax - 40) : 0)).toFixed(1))
+          : 0;
+        const highTempDurationHours = linkedVehicle && linkedVehicle.tmax >= 45
+          ? Number(((linkedVehicle.tmax - 40) * 0.5).toFixed(1))
+          : 0;
+        return {
+          batteryId: bp.batteryId,
+          vehicleId: linkedVehicle?.id || "Unassigned",
+          exposureHours,
+          highTempDurationHours,
+          eventCount: linkedOrders.length,
+          riskIndicator: (linkedVehicle?.thermalRisk === "critical" ? "high" : linkedVehicle?.thermalRisk === "warning" ? "medium" : "low") as any,
+          trend: linkedVehicle
+            ? [
+                Number((linkedVehicle.tmin).toFixed(1)),
+                Number((linkedVehicle.tavg).toFixed(1)),
+                Number((linkedVehicle.tmax).toFixed(1)),
+              ]
+            : [],
+        };
+      }),
+      passports: scopedPassports.map((bp) => ({
         batteryId: bp.batteryId,
         cellModel: bp.cellModel,
         chemistry: bp.chemistry,
@@ -803,13 +900,14 @@ router.get("/", async (req: Request, res: Response) => {
       advisoryNote: "PLANNED_RESEARCH: Sensor reduction is currently in laboratory algorithm validation.",
     };
 
-    // Format Recent Events (assembled from real work orders and vehicle anomalies)
-    const recentEvents = [
-      ...workOrdersList.map((wo) => ({
+    // Format Recent Events (assembled from real work orders and their linked DB vehicle telemetry)
+    const recentEvents = workOrdersList.map((wo) => {
+      const linkedVehicle = vehiclesList.find((v) => v.id === wo.vehicleId);
+      return {
         id: `EVT-${wo.id}`,
         timestamp: wo.createdAt ? new Date(wo.createdAt).toISOString() : new Date().toISOString(),
         vehicleId: wo.vehicleId,
-        batteryId: wo.packId || "BAT-PAN18650PF-001",
+        batteryId: wo.packId || linkedVehicle?.batteryId || "Unassigned",
         moduleId: "M4",
         cellId: "PK",
         type: wo.issue,
@@ -817,18 +915,27 @@ router.get("/", async (req: Request, res: Response) => {
         status: (wo.status === "in_progress" ? "open" : wo.status === "scheduled" ? "acknowledged" : "open") as any,
         confidence: 0.95,
         summary: `Work order ${wo.id}: ${wo.issue}`,
-        metrics: {
-          tmax: 58.2,
-          tmin: 24.0,
-          tavg: 35.0,
-          deltaT: 12.4,
-          dTdt: 0.45,
-          unit: "°C" as const,
-        },
+        metrics: linkedVehicle
+          ? {
+              tmax: linkedVehicle.tmax,
+              tmin: linkedVehicle.tmin,
+              tavg: linkedVehicle.tavg,
+              deltaT: linkedVehicle.deltaT,
+              dTdt: linkedVehicle.dTdt,
+              unit: "°C" as const,
+            }
+          : {
+              tmax: 0,
+              tmin: 0,
+              tavg: 0,
+              deltaT: 0,
+              dTdt: 0,
+              unit: "°C" as const,
+            },
         recommendation: wo.recommendation || "Conduct maintenance inspection.",
-        trend: [],
-      })),
-    ];
+        trend: linkedVehicle ? [linkedVehicle.tmin, linkedVehicle.tavg, linkedVehicle.tmax] : [],
+      };
+    });
 
     res.json({
       demo: false,

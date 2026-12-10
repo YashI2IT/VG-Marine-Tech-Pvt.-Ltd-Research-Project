@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { loadTelemetryConfig, TelemetryRuntimeConfig } from "./config";
 import {
   createDeviceSequenceState,
@@ -22,6 +23,7 @@ export interface AcquisitionStatus {
   lastMessageAt: string | null;
   lastError: string | null;
   missingFeaturesLast: string[];
+  liveFeedActive?: boolean;
 }
 
 export class AcquisitionManager {
@@ -39,6 +41,9 @@ export class AcquisitionManager {
   private serialConnected = false;
   private serialReason: string | null = null;
   private staleTimer: NodeJS.Timeout | null = null;
+  private liveFeedTimer: NodeJS.Timeout | null = null;
+  private liveFeedActive = false;
+  private liveFeedIndex = 0;
 
   constructor() {
     this.cfg = loadTelemetryConfig();
@@ -75,12 +80,92 @@ export class AcquisitionManager {
       lastMessageAt: this.lastMessageAt,
       lastError: this.lastError,
       missingFeaturesLast: this.missingFeaturesLast,
+      liveFeedActive: this.liveFeedActive,
     };
   }
 
+  public isLiveFeedActive(): boolean {
+    return this.liveFeedActive;
+  }
+
+  public async startLiveFeed(hz: number = 2): Promise<boolean> {
+    const replayStatus = simulationEngine.getState().status;
+    if (replayStatus === "RUNNING" || replayStatus === "PAUSED") {
+      await simulationEngine.stop();
+    }
+
+    if (this.liveFeedTimer) {
+      clearInterval(this.liveFeedTimer);
+      this.liveFeedTimer = null;
+    }
+
+    const clampedHz = Math.min(10, Math.max(0.5, Number(hz) || 2));
+    const intervalMs = Math.max(100, Math.round(1000 / clampedHz));
+    const wasActive = this.liveFeedActive;
+    this.liveFeedActive = true;
+
+    if (!wasActive) {
+      // Immediate first tick when transitioning from stopped to active
+      void this.injectSimulatedPacket();
+    }
+
+    this.liveFeedTimer = setInterval(() => {
+      void this.injectSimulatedPacket();
+    }, intervalMs);
+
+    return true;
+  }
+
+  public stopLiveFeed(): boolean {
+    this.liveFeedActive = false;
+    if (this.liveFeedTimer) {
+      clearInterval(this.liveFeedTimer);
+      this.liveFeedTimer = null;
+    }
+    return true;
+  }
+
+  public injectSimulatedPacket(overrideValues?: Record<string, any>) {
+    this.liveFeedIndex++;
+    const t = this.liveFeedIndex * 0.5;
+    const baseVoltage = 3.75 - 0.0005 * (this.liveFeedIndex % 500);
+    const cyclePhase = Math.sin(t * 0.1) * Math.cos(t * 0.05);
+    const currentA = cyclePhase < -0.2 ? -3.2 : cyclePhase > 0.4 ? 1.5 : -1.45 + Math.sin(t) * 0.4;
+    const voltageV = Number((baseVoltage + currentA * 0.035 + (Math.random() * 0.004 - 0.002)).toFixed(4));
+    const chamberTemp = 25.0;
+    const powerW = Number((voltageV * currentA).toFixed(4));
+    const currentAbs = Math.abs(currentA);
+    const ah = Number((0.05 + this.liveFeedIndex * 0.0008).toFixed(4));
+    const batteryTemp = Number((25.4 + Math.sin(t * 0.02) * 1.8 + Math.random() * 0.1).toFixed(2));
+
+    const packet = {
+      device_id: "BMS-CAN-01",
+      timestamp: new Date().toISOString(),
+      sample_time: Number(t.toFixed(1)),
+      voltage_v: voltageV,
+      current_a: Number(currentA.toFixed(3)),
+      ah,
+      chamber_temp_degC: chamberTemp,
+      power_w: powerW,
+      current_abs_a: Number(currentAbs.toFixed(3)),
+      battery_temp_degC: batteryTemp,
+      ...(overrideValues || {}),
+    };
+
+    return this.ingestHttp(packet);
+  }
+
   public authorize(tokenHeader: string | undefined): boolean {
-    if (!this.cfg.ingestToken) return true;
-    return tokenHeader === this.cfg.ingestToken;
+    if (!this.cfg.ingestToken) {
+      if (process.env.NODE_ENV === "production" || process.env.STRICT_TELEMETRY_AUTH === "true") {
+        return false;
+      }
+      return true;
+    }
+    if (!tokenHeader) return false;
+    const expectedDigest = crypto.createHash("sha256").update(this.cfg.ingestToken).digest();
+    const providedDigest = crypto.createHash("sha256").update(tokenHeader).digest();
+    return crypto.timingSafeEqual(expectedDigest, providedDigest);
   }
 
   public async start(): Promise<void> {

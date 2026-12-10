@@ -14,6 +14,9 @@ export const users = pgTable("users", {
   role: varchar("role", { length: 50 }).notNull().default("user"),
   status: varchar("status", { length: 50 }).notNull().default("active"),
   onboardingCompleted: boolean("onboarding_completed").notNull().default(false),
+  tokenVersion: integer("token_version").notNull().default(1),
+  failedLoginAttempts: integer("failed_login_attempts").notNull().default(0),
+  lockedUntil: timestamp("locked_until"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -127,6 +130,7 @@ export const telemetryRecords = pgTable("telemetry_records", {
   batchId: varchar("batch_id", { length: 255 }),
   deviceId: varchar("device_id", { length: 255 }),
   dataSource: varchar("data_source", { length: 50 }).notNull().default("DATASET_REPLAY"),
+  tenantId: integer("tenant_id").notNull().default(1),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -144,6 +148,7 @@ export const predictionRecords = pgTable("prediction_records", {
   confidence: varchar("confidence", { length: 50 }).notNull().default("VALID"),
   oodStatus: varchar("ood_status", { length: 50 }).notNull().default("IN-DISTRIBUTION"),
   status: varchar("status", { length: 50 }).notNull().default("SUCCESS"),
+  tenantId: integer("tenant_id").notNull().default(1),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -154,6 +159,7 @@ export const quarantinedRecords = pgTable("quarantined_records", {
   payload: jsonb("payload").notNull(),
   violationReasons: jsonb("violation_reasons").notNull(),
   trustDecision: varchar("trust_decision", { length: 50 }).notNull().default("BLOCK"),
+  tenantId: integer("tenant_id").notNull().default(1),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -313,4 +319,28 @@ export const reports = pgTable("reports", {
   reportData: jsonb("report_data"),
   generatedAt: timestamp("generated_at").defaultNow().notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const userSettings = pgTable("user_settings", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").references(() => users.id, { onDelete: "cascade" }).notNull().unique(),
+  displayName: varchar("display_name", { length: 255 }),
+  criticalAlerts: varchar("critical_alerts", { length: 50 }).notNull().default("email"),
+  watchBandNotifications: varchar("watch_band_notifications", { length: 50 }).notNull().default("digest"),
+  temperatureUnit: varchar("temperature_unit", { length: 10 }).notNull().default("c"),
+  theme: varchar("theme", { length: 50 }).notNull().default("light"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});
+
+export const auditLogs = pgTable("audit_logs", {
+  id: serial("id").primaryKey(),
+  tenantId: integer("tenant_id").references(() => tenants.id, { onDelete: "cascade" }),
+  entityType: varchar("entity_type", { length: 100 }).notNull(),
+  entityId: varchar("entity_id", { length: 255 }).notNull(),
+  actionType: varchar("action_type", { length: 100 }).notNull(),
+  performedBy: integer("performed_by").references(() => users.id, { onDelete: "set null" }),
+  performedByName: varchar("performed_by_name", { length: 255 }).notNull(),
+  timestamp: timestamp("timestamp").defaultNow().notNull(),
+  description: text("description"),
+  metadata: jsonb("metadata"),
 });

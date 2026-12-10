@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { initDb, pool } from "./db";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
+import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import dotenv from "dotenv";
 import authRoutes from "./api/auth";
@@ -13,6 +14,7 @@ import vehiclesRoutes from "./api/vehicles";
 import reportsRoutes from "./api/reports";
 import thermalRoutes from "./api/thermal";
 import onboardingRoutes from "./api/onboarding";
+import settingsRoutes from "./api/settings";
 import { acquisitionManager } from "./acquisition/manager";
 import { trafficTracker } from "./metrics/traffic";
 import { billingService } from "./billing/razorpay";
@@ -20,13 +22,25 @@ import { cloudStorage } from "./cloud/storage";
 import { ledgerGateway } from "./blockchain/ledger";
 import { authRateLimiter, billingRateLimiter, telemetryIngestRateLimiter } from "./middleware/rateLimiter";
 import jwt from "jsonwebtoken";
-import { getJwtSecret, AuthenticatedUser, requireOnboardingComplete } from "./middleware/auth";
+import { getJwtSecret, AuthenticatedRequest, AuthenticatedUser, requireAuth, requireOnboardingComplete } from "./middleware/auth";
+import { isAllowedOrigin, requireCsrf } from "./middleware/security";
+import { writeAuditLog } from "./utils/audit";
 
 dotenv.config();
 
 const app = express();
+app.disable("x-powered-by");
 const port = process.env.PORT || 3001;
 const frontendUrl = process.env.FRONTEND_URL || "http://localhost:3000";
+
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginResourcePolicy: { policy: "same-site" },
+    frameguard: { action: "deny" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+  })
+);
 
 // Request correlation ID and exposed headers middleware
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -42,20 +56,28 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// CORS configuration with explicitly exposed headers
+// Strict CORS configuration — never reflect arbitrary untrusted origins
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || origin === frontendUrl || origin.startsWith("http://localhost:") || origin.startsWith("http://127.0.0.1:") || origin === "https://api.razorpay.com") {
+    if (isAllowedOrigin(origin) || origin === "https://api.razorpay.com") {
       callback(null, true);
     } else {
-      callback(null, true);
+      callback(null, false);
     }
   },
   credentials: true,
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-CSRF-Token",
+    "X-Request-Id",
+    "X-Telemetry-Token",
+  ],
   exposedHeaders: [
     "X-Request-Id",
     "request-id",
     "x-rtb-fingerprint-id",
+    "X-CSRF-Token",
     "Retry-After",
     "X-RateLimit-Limit",
     "X-RateLimit-Remaining",
@@ -64,15 +86,19 @@ app.use(cors({
   ]
 }));
 
-// Retain rawBody buffer for cryptographic webhook signature verification
+// Retain rawBody buffer for cryptographic webhook signature verification with strict payload cap
 app.use(express.json({
+  limit: "2mb",
   verify: (req: any, _res, buf) => {
     req.rawBody = buf;
   }
 }));
 app.use(cookieParser());
 
-// Request logger and traffic analytics
+// Enforce Double-Submit CSRF verification on authenticated browser mutations
+app.use("/api", requireCsrf);
+
+// Request logger and traffic analytics (verify JWT signature cleanly before attributing identity)
 app.use((req: Request, res: Response, next: NextFunction) => {
   const start = Date.now();
   const bytesIn = parseInt(req.headers["content-length"] || "0", 10) || 0;
@@ -82,12 +108,12 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     let user = (req as any).user;
     if (!user && (req.cookies?.token || req.headers?.authorization)) {
       try {
-        const rawToken = req.cookies?.token || (req.headers?.authorization as string)?.replace(/^Bearer\s+/, "");
+        const rawToken = req.cookies?.token || (req.headers?.authorization as string)?.replace(/^Bearer\s+/i, "");
         if (rawToken) {
-          user = jwt.decode(rawToken) as any;
+          user = jwt.verify(rawToken, getJwtSecret()) as any;
         }
       } catch {
-        // ignore decode failure for traffic tracking
+        // Ignore unverified or expired tokens so unauthenticated traffic is never attributed to spoofed identities
       }
     }
 
@@ -220,22 +246,12 @@ app.get("/ready", async (req: Request, res: Response) => {
 // Step 1: POST /api/create-order
 // Accepts: { amount (paise), currency, receipt, notes, planId }
 // Returns: { order_id, amount, currency, key_id, providerVerified, mode }
-app.post("/api/create-order", billingRateLimiter, async (req: Request, res: Response) => {
+app.post("/api/create-order", requireAuth, billingRateLimiter, async (req: Request, res: Response) => {
   const { amount, currency, receipt, notes, planId } = req.body;
 
-  // Extract tenant/user if authenticated
-  let tenantId = 1;
-  const authHeader = req.headers.authorization;
-  const cookieToken = req.cookies?.token;
-  const token = (authHeader && authHeader.startsWith("Bearer ")) ? authHeader.slice(7) : cookieToken;
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, getJwtSecret()) as AuthenticatedUser;
-      if (decoded.tenantId) tenantId = decoded.tenantId;
-    } catch {
-      // Unauthenticated / public request
-    }
-  }
+  // Extract tenant/user from authenticated session (enforced by requireAuth)
+  const reqUser = (req as AuthenticatedRequest).user!;
+  const tenantId = reqUser.role === "admin" && req.body?.tenantId ? Number(req.body.tenantId) : (reqUser.tenantId || 1);
 
   // 1. Catalog plan order (trusted server-side pricing strictly enforced)
   if (planId) {
@@ -286,7 +302,7 @@ app.post("/api/create-order", billingRateLimiter, async (req: Request, res: Resp
 // Step 3: POST /api/verify-payment
 // Accepts: { order_id, payment_id, signature, expected_amount, expected_currency }
 // Algorithm: HMAC-SHA256(order_id + "|" + payment_id, KEY_SECRET)
-app.post("/api/verify-payment", billingRateLimiter, async (req: Request, res: Response) => {
+app.post("/api/verify-payment", requireAuth, billingRateLimiter, async (req: Request, res: Response) => {
   const order_id = req.body.order_id || req.body.razorpay_order_id;
   const payment_id = req.body.payment_id || req.body.razorpay_payment_id;
   const signature = req.body.signature || req.body.razorpay_signature;
@@ -297,25 +313,23 @@ app.post("/api/verify-payment", billingRateLimiter, async (req: Request, res: Re
     });
   }
 
-  // Extract tenant/user if authenticated
-  let tenantId: number | undefined;
-  const authHeader = req.headers.authorization;
-  const cookieToken = req.cookies?.token;
-  const token = (authHeader && authHeader.startsWith("Bearer ")) ? authHeader.slice(7) : cookieToken;
-  if (token) {
-    try {
-      const decoded = jwt.verify(token, getJwtSecret()) as AuthenticatedUser;
-      if (decoded.tenantId) tenantId = decoded.tenantId;
-    } catch {
-      // Unauthenticated
-    }
-  }
+  const reqUser = (req as AuthenticatedRequest).user!;
+  const tenantId = reqUser.role === "admin" ? undefined : (reqUser.tenantId || 1);
 
   try {
     const result = await billingService.verifyStandardPayment(order_id, payment_id, signature, {
       tenantId,
       expectedAmount: req.body.expected_amount ? Number(req.body.expected_amount) / 100 : undefined,
       expectedCurrency: req.body.expected_currency,
+    });
+    void writeAuditLog({
+      tenantId: reqUser.tenantId || 1,
+      entityType: "billing_order",
+      entityId: order_id,
+      actionType: "PAYMENT_VERIFIED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Verified Razorpay payment ${payment_id} for order ${order_id}.`,
     });
     return res.status(200).json(result);
   } catch (err: any) {
@@ -337,16 +351,17 @@ app.post("/api/billing/webhook", billingRateLimiter, async (req: Request, res: R
   }
 });
 
-// API Routes with rate limiting protection
-app.use("/api/auth", authRateLimiter, authRoutes);
+// API Routes with rate limiting protection (auth rate limits applied per-endpoint inside authRoutes)
+app.use("/api/auth", authRoutes);
 app.use("/api/onboarding", onboardingRoutes);
-app.use("/api/dashboard", requireOnboardingComplete, dashboardRoutes);
+app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/virtual-sensor", virtualSensorRoutes);
 app.use("/api/trustsense", trustsenseRoutes);
-app.use("/api/vehicles", requireOnboardingComplete, vehiclesRoutes);
-app.use("/api/reports", requireOnboardingComplete, reportsRoutes);
-app.use("/api/thermal", requireOnboardingComplete, thermalRoutes);
+app.use("/api/vehicles", vehiclesRoutes);
+app.use("/api/reports", reportsRoutes);
+app.use("/api/thermal", thermalRoutes);
+app.use("/api/settings", settingsRoutes);
 
 // Resilient alias routes for clients configured with /api in NEXT_PUBLIC_API_URL
 app.use("/api/api/trustsense", trustsenseRoutes);

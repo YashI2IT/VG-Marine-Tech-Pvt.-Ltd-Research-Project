@@ -1,32 +1,38 @@
 import { Router, Request, Response } from "express";
 import { z } from "zod";
-import { eq, desc, and, or, ilike } from "drizzle-orm";
+import { eq, desc } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { requireAuth, requireAdmin } from "../middleware/auth";
+import { requireAuth, requireAdmin, requireOnboardingComplete, AuthenticatedRequest } from "../middleware/auth";
+import {
+  VEHICLE_STATUSES,
+  THERMAL_RISK_LEVELS,
+  WORK_ORDER_PRIORITIES,
+  SAFE_ID_REGEX,
+  WORKSPACE_NAME_REGEX,
+} from "../constants/domain";
+import { writeAuditLog } from "../utils/audit";
 
 const router = Router();
-
-// Protect all vehicle endpoints with authentication
 router.use(requireAuth);
 
 const vehicleInputSchema = z.object({
-  id: z.string().min(2, "Vehicle ID must be at least 2 characters").regex(/^[A-Za-z0-9_-]+$/, "ID may only contain letters, numbers, dashes, underscores"),
-  name: z.string().min(2, "Vehicle name must be at least 2 characters"),
-  fleet: z.string().min(2, "Fleet name must be at least 2 characters").default("Metro North"),
-  status: z.enum(["healthy", "watch", "warning", "critical", "degraded", "faulty"]).default("healthy"),
-  batteryId: z.string().min(2, "Battery ID is required"),
-  deviceId: z.string().optional(),
-  thermalRisk: z.enum(["info", "watch", "warning", "critical"]).default("info"),
-  coolingHealth: z.enum(["healthy", "watch", "warning", "critical", "degraded", "faulty"]).default("healthy"),
-  sensorHealth: z.enum(["healthy", "watch", "warning", "critical", "degraded", "faulty"]).default("healthy"),
-  maintenancePriority: z.enum(["low", "medium", "high", "urgent"]).default("low"),
-  location: z.string().default("Depot A"),
-  tmax: z.number().default(25.0),
-  tmin: z.number().default(24.0),
-  tavg: z.number().default(24.5),
-  deltaT: z.number().default(1.0),
-  dTdt: z.number().default(0.0),
+  id: z.string().trim().regex(SAFE_ID_REGEX, "Vehicle ID must be 2-64 alphanumeric, dash, or underscore characters"),
+  name: z.string().trim().regex(WORKSPACE_NAME_REGEX, "Vehicle name must be valid alphanumeric text (2-120 characters)"),
+  fleet: z.string().trim().min(2, "Fleet name must be at least 2 characters").default("Metro North"),
+  status: z.enum(VEHICLE_STATUSES).default("healthy"),
+  batteryId: z.string().trim().regex(SAFE_ID_REGEX, "Battery ID must be valid identifier"),
+  deviceId: z.string().trim().optional(),
+  thermalRisk: z.enum(THERMAL_RISK_LEVELS).default("info"),
+  coolingHealth: z.enum(VEHICLE_STATUSES).default("healthy"),
+  sensorHealth: z.enum(VEHICLE_STATUSES).default("healthy"),
+  maintenancePriority: z.enum(["low", "medium", "high", "urgent"] as const).default("low"),
+  location: z.string().trim().min(2).default("Depot A"),
+  tmax: z.number().min(-40).max(150).default(25.0),
+  tmin: z.number().min(-40).max(150).default(24.0),
+  tavg: z.number().min(-40).max(150).default(24.5),
+  deltaT: z.number().min(0).max(100).default(1.0),
+  dTdt: z.number().min(-20).max(20).default(0.0),
 });
 
 const vehicleUpdateSchema = vehicleInputSchema.partial().omit({ id: true });
@@ -56,21 +62,25 @@ function formatVehicle(v: typeof schema.vehicles.$inferSelect) {
   };
 }
 
-// 1. GET /api/vehicles - List all vehicles with tenant scoping
+// 1. GET /api/vehicles - List all vehicles with strict tenant scoping
 router.get("/", async (req: Request, res: Response) => {
   try {
-    const { status, fleet, search } = req.query;
-    const user = (req as any).user;
+    const { status, fleet, search, asOf } = req.query;
+    const user = (req as AuthenticatedRequest).user!;
 
     const allVehicles = await db
       .select()
       .from(schema.vehicles)
+      .where(user.role === "admin" ? undefined : eq(schema.vehicles.tenantId, user.tenantId || 1))
       .orderBy(desc(schema.vehicles.id));
 
     let filtered = allVehicles;
-    // Enforce tenant boundary for non-admin users
-    if (user?.role !== "admin" && user?.tenantId) {
-      filtered = filtered.filter((v) => !v.tenantId || v.tenantId === user.tenantId);
+
+    if (asOf && typeof asOf === "string") {
+      const cutoff = Date.parse(asOf);
+      if (!Number.isNaN(cutoff)) {
+        filtered = filtered.filter((v) => !v.lastUpdate || new Date(v.lastUpdate).getTime() <= cutoff);
+      }
     }
 
     if (status && typeof status === "string") {
@@ -110,8 +120,8 @@ router.get("/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: `Vehicle '${vehicleId}' not found` });
     }
 
-    const user = (req as any).user;
-    if (user && user.role !== "admin" && vehicle.tenantId && user.tenantId && vehicle.tenantId !== user.tenantId) {
+    const user = (req as AuthenticatedRequest).user!;
+    if (user.role !== "admin" && vehicle.tenantId !== (user.tenantId || 1)) {
       return res.status(403).json({ error: "Forbidden: Access denied to vehicle belonging to another tenant" });
     }
 
@@ -123,7 +133,7 @@ router.get("/:id", async (req: Request, res: Response) => {
 });
 
 // 3. POST /api/vehicles - Create vehicle record
-router.post("/", async (req: Request, res: Response) => {
+router.post("/", requireAuth, requireOnboardingComplete, async (req: Request, res: Response) => {
   const parsed = vehicleInputSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
@@ -169,6 +179,16 @@ router.post("/", async (req: Request, res: Response) => {
       .returning();
 
     res.status(201).json(formatVehicle(created));
+    const user = (req as AuthenticatedRequest).user!;
+    void writeAuditLog({
+      tenantId: created.tenantId,
+      entityType: "vehicle",
+      entityId: created.id,
+      actionType: "VEHICLE_CREATED",
+      performedBy: user.id,
+      performedByName: user.name || user.email,
+      description: `Registered vehicle ${created.id} (${created.name}).`,
+    });
   } catch (err) {
     console.error("Error creating vehicle:", err);
     res.status(500).json({ error: "Failed to persist vehicle" });
@@ -176,7 +196,7 @@ router.post("/", async (req: Request, res: Response) => {
 });
 
 // 4. PATCH /api/vehicles/:id - Update vehicle record
-router.patch("/:id", async (req: Request, res: Response) => {
+router.patch("/:id", requireAuth, requireOnboardingComplete, async (req: Request, res: Response) => {
   const vehicleId = req.params.id as string;
   const parsed = vehicleUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -215,6 +235,15 @@ router.patch("/:id", async (req: Request, res: Response) => {
       .returning();
 
     res.json(formatVehicle(updated));
+    void writeAuditLog({
+      tenantId: updated.tenantId,
+      entityType: "vehicle",
+      entityId: updated.id,
+      actionType: "VEHICLE_UPDATED",
+      performedBy: user.id,
+      performedByName: user.name || user.email,
+      description: `Updated vehicle ${updated.id} fields: ${Object.keys(parsed.data).join(", ")}.`,
+    });
   } catch (err) {
     console.error("Error updating vehicle:", err);
     res.status(500).json({ error: "Failed to update vehicle" });
@@ -222,7 +251,7 @@ router.patch("/:id", async (req: Request, res: Response) => {
 });
 
 // 5. DELETE /api/vehicles/:id - Delete vehicle (Admin only)
-router.delete("/:id", requireAdmin, async (req: Request, res: Response) => {
+router.delete("/:id", requireAuth, requireAdmin, async (req: Request, res: Response) => {
   const vehicleId = req.params.id as string;
 
   try {
@@ -247,6 +276,15 @@ router.delete("/:id", requireAdmin, async (req: Request, res: Response) => {
       .returning();
 
     res.json({ message: `Vehicle '${vehicleId}' deleted successfully` });
+    void writeAuditLog({
+      tenantId: existing.tenantId,
+      entityType: "vehicle",
+      entityId: vehicleId,
+      actionType: "VEHICLE_DELETED",
+      performedBy: user.id,
+      performedByName: user.name || user.email,
+      description: `Deleted vehicle ${vehicleId}.`,
+    });
   } catch (err) {
     console.error("Error deleting vehicle:", err);
     res.status(500).json({ error: "Failed to delete vehicle" });

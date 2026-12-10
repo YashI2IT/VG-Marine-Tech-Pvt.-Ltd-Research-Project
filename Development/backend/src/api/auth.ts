@@ -5,16 +5,30 @@ import crypto from "crypto";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { requireAuth, AuthenticatedRequest, getJwtSecret } from "../middleware/auth";
+import {
+  requireAuth,
+  AuthenticatedRequest,
+  getJwtSecret,
+  revokeTokenJti,
+  invalidateUserAuthCache,
+} from "../middleware/auth";
+import { CSRF_COOKIE_NAME, setCsrfCookie } from "../middleware/security";
+import { authRateLimiter, sessionRateLimiter } from "../middleware/rateLimiter";
+import { PUBLIC_REGISTER_ROLES, PERSON_NAME_REGEX } from "../constants/domain";
+import { writeAuditLog } from "../utils/audit";
 
 const router = Router();
 
 // Zod schemas
 const registerSchema = z.object({
-  name: z.string().min(2, "Name must be at least 2 characters").optional(),
-  email: z.string().email("Invalid email format"),
+  name: z
+    .string()
+    .trim()
+    .regex(PERSON_NAME_REGEX, "Name must start with a letter and contain only letters, spaces, periods, hyphens, or apostrophes")
+    .optional(),
+  email: z.string().trim().email("Invalid email format"),
   password: z.string().min(6, "Password must be at least 6 characters"),
-  role: z.enum(["user", "admin", "operator", "viewer"]).optional().default("user"),
+  role: z.enum(PUBLIC_REGISTER_ROLES).optional().default("user"),
 });
 
 const loginSchema = z.object({
@@ -34,18 +48,31 @@ export function hashPassword(password: string): string {
   return `${salt}:${hash}`;
 }
 
-// Helper to verify password (supports both salt:hash and legacy plain text fallback)
+// Helper to verify password strictly via salted scrypt & timing-safe compare
 export function verifyPassword(password: string, stored: string): boolean {
-  if (!stored.includes(":")) {
-    return password === stored;
+  if (!stored || !stored.includes(":")) {
+    return false;
   }
   const [salt, originalHash] = stored.split(":");
-  const testHash = crypto.scryptSync(password, salt, 64).toString("hex");
-  return crypto.timingSafeEqual(Buffer.from(originalHash, "hex"), Buffer.from(testHash, "hex"));
+  if (!salt || !originalHash) return false;
+  const origBuf = Buffer.from(originalHash, "hex");
+  const testBuf = crypto.scryptSync(password, salt, 64);
+  if (origBuf.length === 0 || origBuf.length !== testBuf.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(origBuf, testBuf);
 }
 
+const MAX_FAILED_LOGIN_ATTEMPTS = 5;
+const LOCKOUT_DURATION_MS = 15 * 60 * 1000;
+
 // --- POST /register ---
-router.post("/register", async (req: Request, res: Response) => {
+router.post("/register", authRateLimiter, async (req: Request, res: Response) => {
+  if (req.body?.role === "admin") {
+    return res.status(403).json({
+      error: "Forbidden: Administrator accounts cannot be self-registered.",
+    });
+  }
   const result = registerSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({
@@ -69,8 +96,7 @@ router.post("/register", async (req: Request, res: Response) => {
       return res.status(409).json({ error: "An account with this email already exists." });
     }
 
-    // Insert new user into PostgreSQL
-    const isOnboardingComplete = role === "admin";
+    // Insert new user into PostgreSQL (public registration always requires company onboarding)
     const [newUser] = await db
       .insert(schema.users)
       .values({
@@ -79,41 +105,28 @@ router.post("/register", async (req: Request, res: Response) => {
         passwordHash: hashPassword(password),
         role: role || "user",
         status: "active",
-        onboardingCompleted: isOnboardingComplete,
+        onboardingCompleted: false,
       })
       .returning();
 
-    // If role is admin, assign to default platform tenant 1; otherwise create dedicated organization tenant
-    let tenantId = 1;
-    if (role === "admin") {
-      const [assignedTenant] = await db
-        .insert(schema.tenantUsers)
-        .values({
-          tenantId: 1,
-          userId: newUser.id,
-        })
-        .onConflictDoNothing()
-        .returning();
-      tenantId = assignedTenant?.tenantId || 1;
-    } else {
-      const orgName = name?.trim() ? `${name.trim()}'s Organization` : "New Organization";
-      const [newTenant] = await db
-        .insert(schema.tenants)
-        .values({
-          name: orgName,
-        })
-        .returning();
-      
-      await db
-        .insert(schema.tenantUsers)
-        .values({
-          tenantId: newTenant.id,
-          userId: newUser.id,
-        })
-        .onConflictDoNothing();
-      
-      tenantId = newTenant.id;
-    }
+    // Create dedicated organization tenant for registered account
+    const orgName = name?.trim() ? `${name.trim()}'s Organization` : "New Organization";
+    const [newTenant] = await db
+      .insert(schema.tenants)
+      .values({
+        name: orgName,
+      })
+      .returning();
+
+    await db
+      .insert(schema.tenantUsers)
+      .values({
+        tenantId: newTenant.id,
+        userId: newUser.id,
+      })
+      .onConflictDoNothing();
+
+    const tenantId = newTenant.id;
 
     // Issue JWT token and set authentication cookie
     const payload = {
@@ -123,6 +136,8 @@ router.post("/register", async (req: Request, res: Response) => {
       name: newUser.name || undefined,
       tenantId,
       onboardingCompleted: newUser.onboardingCompleted,
+      tv: newUser.tokenVersion ?? 1,
+      jti: crypto.randomUUID(),
     };
 
     const secret = getJwtSecret();
@@ -132,7 +147,19 @@ router.post("/register", async (req: Request, res: Response) => {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
+      path: "/",
       maxAge: 24 * 60 * 60 * 1000,
+    });
+    setCsrfCookie(res);
+
+    void writeAuditLog({
+      tenantId,
+      entityType: "user",
+      entityId: String(newUser.id),
+      actionType: "USER_REGISTERED",
+      performedBy: newUser.id,
+      performedByName: newUser.name || newUser.email,
+      description: `New ${newUser.role} account registered under tenant #${tenantId}.`,
     });
 
     return res.status(201).json({
@@ -147,7 +174,7 @@ router.post("/register", async (req: Request, res: Response) => {
 });
 
 // --- POST /login ---
-router.post("/login", async (req: Request, res: Response) => {
+router.post("/login", authRateLimiter, async (req: Request, res: Response) => {
   const result = loginSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({
@@ -194,8 +221,39 @@ router.post("/login", async (req: Request, res: Response) => {
       }
     }
 
-    if (!user || !verifyPassword(password, user.passwordHash)) {
+    if (!user) {
       return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    if (user.status !== "active") {
+      return res.status(403).json({ error: "Account is suspended or inactive. Contact an administrator." });
+    }
+
+    if (user.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
+      return res.status(429).json({
+        error: "Too many failed login attempts. Account temporarily locked for security; please try again later.",
+      });
+    }
+
+    if (!verifyPassword(password, user.passwordHash)) {
+      const nextAttempts = (user.failedLoginAttempts || 0) + 1;
+      const shouldLock = nextAttempts >= MAX_FAILED_LOGIN_ATTEMPTS;
+      await db
+        .update(schema.users)
+        .set({
+          failedLoginAttempts: shouldLock ? 0 : nextAttempts,
+          lockedUntil: shouldLock ? new Date(Date.now() + LOCKOUT_DURATION_MS) : null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.users.id, user.id));
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    if (user.failedLoginAttempts > 0 || user.lockedUntil) {
+      await db
+        .update(schema.users)
+        .set({ failedLoginAttempts: 0, lockedUntil: null, updatedAt: new Date() })
+        .where(eq(schema.users.id, user.id));
     }
 
     // Determine tenantId
@@ -215,6 +273,8 @@ router.post("/login", async (req: Request, res: Response) => {
       name: user.name || undefined,
       tenantId,
       onboardingCompleted,
+      tv: user.tokenVersion ?? 1,
+      jti: crypto.randomUUID(),
     };
 
     const secret = getJwtSecret();
@@ -225,8 +285,10 @@ router.post("/login", async (req: Request, res: Response) => {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
+      path: "/",
       maxAge,
     });
+    setCsrfCookie(res);
 
     return res.json({
       message: "Login successful",
@@ -240,13 +302,46 @@ router.post("/login", async (req: Request, res: Response) => {
 });
 
 // --- POST /logout ---
-router.post("/logout", (req: Request, res: Response) => {
-  res.clearCookie("token");
+router.post("/logout", async (req: Request, res: Response) => {
+  const token =
+    (req.cookies?.token as string | undefined) ||
+    (req.headers.authorization?.toLowerCase().startsWith("bearer ")
+      ? req.headers.authorization.split(" ")[1]
+      : undefined);
+
+  if (token) {
+    try {
+      const decoded = jwt.verify(token, getJwtSecret()) as { id?: number; email?: string; jti?: string; exp?: number; tenantId?: number };
+      if (decoded.jti) revokeTokenJti(decoded.jti, decoded.exp);
+      if (typeof decoded.id === "number") {
+        const [u] = await db.select({ tokenVersion: schema.users.tokenVersion }).from(schema.users).where(eq(schema.users.id, decoded.id)).limit(1);
+        await db
+          .update(schema.users)
+          .set({ tokenVersion: (u?.tokenVersion || 1) + 1, updatedAt: new Date() })
+          .where(eq(schema.users.id, decoded.id));
+        invalidateUserAuthCache(decoded.id);
+        void writeAuditLog({
+          tenantId: decoded.tenantId || 1,
+          entityType: "user",
+          entityId: String(decoded.id),
+          actionType: "USER_LOGOUT",
+          performedBy: decoded.id,
+          performedByName: decoded.email || `User #${decoded.id}`,
+          description: "Signed out and revoked active session token version.",
+        });
+      }
+    } catch {
+      // Expired/invalid token still clears client cookies cleanly
+    }
+  }
+
+  res.clearCookie("token", { path: "/" });
+  res.clearCookie(CSRF_COOKIE_NAME, { path: "/" });
   res.json({ message: "Logged out successfully" });
 });
 
 // --- POST /forgot-password ---
-router.post("/forgot-password", (req: Request, res: Response) => {
+router.post("/forgot-password", authRateLimiter, (req: Request, res: Response) => {
   const result = forgotPasswordSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({
@@ -259,7 +354,7 @@ router.post("/forgot-password", (req: Request, res: Response) => {
 });
 
 // --- GET /me ---
-router.get("/me", requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+router.get("/me", sessionRateLimiter, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     if (!req.user?.id) {
       return res.status(401).json({ error: "Unauthorized" });
@@ -282,6 +377,8 @@ router.get("/me", requireAuth, async (req: AuthenticatedRequest, res: Response) 
 
     const tenantId = tenantAssoc?.tenantId || req.user.tenantId || 1;
     const onboardingCompleted = dbUser.onboardingCompleted ?? (dbUser.role === "admin");
+
+    setCsrfCookie(res, req.cookies?.[CSRF_COOKIE_NAME]);
 
     res.json({
       user: {

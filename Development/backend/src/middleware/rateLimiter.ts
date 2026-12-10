@@ -17,8 +17,8 @@ export function createRateLimiter(options: {
   const { windowMs, maxRequests, message = "Too many requests. Please try again later." } = options;
   const store = new Map<string, RateLimitRecord>();
 
-  // Periodically cleanup expired entries
-  setInterval(() => {
+  // Periodically cleanup expired entries (unref so script/CLI processes exit cleanly)
+  const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [key, record] of store.entries()) {
       if (now > record.resetAt) {
@@ -26,11 +26,12 @@ export function createRateLimiter(options: {
       }
     }
   }, Math.max(10000, windowMs));
+  cleanupTimer.unref?.();
 
   return (req: Request, res: Response, next: NextFunction) => {
-    // Determine client identifier (IP or X-Forwarded-For)
+    // Determine client identifier (IP or X-Forwarded-For) scoped per route path
     const ip = (req.headers["x-forwarded-for"] as string) || req.socket.remoteAddress || "127.0.0.1";
-    const key = `${req.baseUrl || req.path}:${ip.split(",")[0].trim()}`;
+    const key = `${req.baseUrl}${req.path}:${ip.split(",")[0].trim()}`;
     const now = Date.now();
 
     const record = store.get(key);
@@ -65,6 +66,12 @@ export const authRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   maxRequests: 30,
   message: "Too many authentication attempts. Please wait 1 minute.",
+});
+
+export const sessionRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 600,
+  message: "Too many session verification requests. Please retry shortly.",
 });
 
 export const billingRateLimiter = createRateLimiter({

@@ -1,4 +1,5 @@
 import { drizzle } from "drizzle-orm/node-postgres";
+import crypto from "crypto";
 import { Pool } from "pg";
 import * as schema from "./schema";
 import * as dotenv from "dotenv";
@@ -340,17 +341,46 @@ export async function initDb(): Promise<void> {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id SERIAL PRIMARY KEY,
+        tenant_id INTEGER REFERENCES tenants(id) ON DELETE CASCADE,
+        entity_type VARCHAR(100) NOT NULL,
+        entity_id VARCHAR(255) NOT NULL,
+        action_type VARCHAR(100) NOT NULL,
+        performed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        performed_by_name VARCHAR(255) NOT NULL,
+        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+        description TEXT,
+        metadata JSONB
+      );
     `);
 
     await client.query(`
       ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_completed BOOLEAN NOT NULL DEFAULT false;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP;
       ALTER TABLE simulation_sessions ADD COLUMN IF NOT EXISTS source_mode VARCHAR(50) NOT NULL DEFAULT 'DATASET_REPLAY';
       ALTER TABLE simulation_sessions ADD COLUMN IF NOT EXISTS device_id VARCHAR(255);
       ALTER TABLE telemetry_records ADD COLUMN IF NOT EXISTS device_id VARCHAR(255);
       ALTER TABLE telemetry_records ADD COLUMN IF NOT EXISTS data_source VARCHAR(50) NOT NULL DEFAULT 'DATASET_REPLAY';
+      ALTER TABLE telemetry_records ADD COLUMN IF NOT EXISTS tenant_id INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE prediction_records ADD COLUMN IF NOT EXISTS tenant_id INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE quarantined_records ADD COLUMN IF NOT EXISTS tenant_id INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS tenant_id INTEGER REFERENCES tenants(id) ON DELETE CASCADE;
       ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS device_id VARCHAR(255);
     `);
+
+    // Upgrade any legacy unsalted password hashes to cryptographic scrypt hashes before removing plaintext auth fallback
+    const unsalted = await client.query<{ id: number; password_hash: string }>(
+      "SELECT id, password_hash FROM users WHERE position(':' in password_hash) = 0"
+    );
+    for (const row of unsalted.rows) {
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hashed = crypto.scryptSync(row.password_hash, salt, 64).toString("hex");
+      await client.query("UPDATE users SET password_hash = $1 WHERE id = $2", [`${salt}:${hashed}`, row.id]);
+    }
 
     await client.query(`
       INSERT INTO tenants (id, name) VALUES (1, 'VG Marine Tech Fleet Ops') ON CONFLICT (id) DO NOTHING;

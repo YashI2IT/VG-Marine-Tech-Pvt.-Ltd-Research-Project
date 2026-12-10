@@ -1,10 +1,12 @@
 import { Router, Response } from "express";
+import crypto from "crypto";
 import { z } from "zod";
 import jwt from "jsonwebtoken";
 import { eq } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
 import { requireAuth, AuthenticatedRequest, getJwtSecret, AuthenticatedUser } from "../middleware/auth";
+import { setCsrfCookie } from "../middleware/security";
 
 const router = Router();
 
@@ -279,7 +281,13 @@ router.post("/complete", async (req: AuthenticatedRequest, res: Response) => {
       })
       .where(eq(schema.users.id, user.id));
 
-    // Re-issue updated JWT token with onboardingCompleted: true
+    // Re-issue updated JWT token with onboardingCompleted: true preserving current token version
+    const [currentDbUser] = await db
+      .select({ tokenVersion: schema.users.tokenVersion })
+      .from(schema.users)
+      .where(eq(schema.users.id, user.id))
+      .limit(1);
+
     const updatedUserPayload: AuthenticatedUser = {
       id: user.id,
       email: user.email,
@@ -287,6 +295,8 @@ router.post("/complete", async (req: AuthenticatedRequest, res: Response) => {
       name: user.name,
       tenantId,
       onboardingCompleted: true,
+      tv: currentDbUser?.tokenVersion ?? user.tv ?? 1,
+      jti: crypto.randomUUID(),
     };
 
     const secret = getJwtSecret();
@@ -296,8 +306,10 @@ router.post("/complete", async (req: AuthenticatedRequest, res: Response) => {
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
+      path: "/",
       maxAge: 24 * 60 * 60 * 1000,
     });
+    setCsrfCookie(res);
 
     res.json({
       success: true,

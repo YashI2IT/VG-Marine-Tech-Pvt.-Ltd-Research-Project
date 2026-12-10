@@ -46,11 +46,18 @@ export class SimulationEngine {
   private datasetKind: "PANASONIC_MAT" | "SYNTHETIC_FALLBACK" = "PANASONIC_MAT";
 
   constructor() {
-    this.loadDataset(this.currentCycle).catch(console.error);
+    this.initDataset();
   }
 
-  public async loadDataset(filename: string): Promise<number> {
-    this.currentCycle = filename;
+  private async initDataset(): Promise<void> {
+    const success = await this.tryLoadDataset(this.currentCycle);
+    if (!success) {
+      setTimeout(() => this.tryLoadDataset(this.currentCycle), 2000);
+      setTimeout(() => this.tryLoadDataset(this.currentCycle), 5000);
+    }
+  }
+
+  private async tryLoadDataset(filename: string): Promise<boolean> {
     try {
       const url = `${thermalAiBaseUrl()}/api/dataset/load_cycle?filename=${encodeURIComponent(
         filename
@@ -61,20 +68,30 @@ export class SimulationEngine {
         this.datasetSamples = data.records;
         this.currentSampleIndex = 0;
         this.datasetKind = "PANASONIC_MAT";
+        this.currentCycle = filename;
         console.log(
-          `[SimulationEngine] Loaded ${this.datasetSamples.length} samples for cycle '${filename}'.`
+          `[SimulationEngine] Successfully loaded ${this.datasetSamples.length} genuine Panasonic NCR18650PF samples for '${filename}'.`
         );
-        return this.datasetSamples.length;
+        return true;
       }
     } catch (e) {
-      console.warn(
-        `[SimulationEngine] Could not load from FastAPI service: ${e}. Using generated test samples (not physical telemetry).`
-      );
+      console.warn(`[SimulationEngine] Dataset load attempt failed: ${e}`);
+    }
+    return false;
+  }
+
+  public async loadDataset(filename: string): Promise<number> {
+    this.currentCycle = filename;
+    const ok = await this.tryLoadDataset(filename);
+    if (ok) {
+      return this.datasetSamples.length;
     }
 
-    this.datasetSamples = this.generateSyntheticDriveCycle(1000);
-    this.datasetKind = "SYNTHETIC_FALLBACK";
-    this.currentSampleIndex = 0;
+    if (this.datasetSamples.length === 0) {
+      this.datasetSamples = this.generateSyntheticDriveCycle(1000);
+      this.datasetKind = "SYNTHETIC_FALLBACK";
+      this.currentSampleIndex = 0;
+    }
     return this.datasetSamples.length;
   }
 
@@ -84,13 +101,14 @@ export class SimulationEngine {
     }
 
     const pipe = telemetryPipeline.getState();
-    if (pipe.activeSource === "LIVE_DEVICE") {
+    if (acquisitionManager.isLiveFeedActive() || pipe.activeSource === "LIVE_DEVICE") {
+      acquisitionManager.stopLiveFeed();
       acquisitionManager.disconnect("switched_to_dataset_replay");
       await telemetryPipeline.endSession();
     }
 
-    if (this.datasetSamples.length === 0) {
-      await this.loadDataset(this.currentCycle);
+    if (this.datasetSamples.length === 0 || this.datasetKind === "SYNTHETIC_FALLBACK") {
+      await this.tryLoadDataset(this.currentCycle);
     }
 
     if (this.status === "IDLE" || this.status === "STOPPED") {

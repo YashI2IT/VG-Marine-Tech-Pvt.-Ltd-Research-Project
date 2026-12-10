@@ -3,10 +3,22 @@ import { z } from "zod";
 import { eq, desc, count, isNotNull, sql } from "drizzle-orm";
 import { db } from "../db";
 import * as schema from "../db/schema";
-import { requireAuth, requireAdmin } from "../middleware/auth";
+import { requireAuth, requireAdmin, AuthenticatedRequest, invalidateUserAuthCache } from "../middleware/auth";
+import { sanitizeCsvCell, safeFilename } from "../middleware/security";
 import { hashPassword } from "./auth";
 import { trafficTracker } from "../metrics/traffic";
 import { billingService, TRUSTED_PLANS } from "../billing/razorpay";
+import { ledgerGateway } from "../blockchain/ledger";
+import { thermalAiBaseUrl } from "../config";
+import {
+  USER_ROLES,
+  USER_STATUSES,
+  WORK_ORDER_PRIORITIES,
+  WORK_ORDER_STATUSES,
+  PERSON_NAME_REGEX,
+  SAFE_ID_REGEX,
+} from "../constants/domain";
+import { writeAuditLog } from "../utils/audit";
 
 const router = Router();
 
@@ -16,13 +28,51 @@ router.use(requireAdmin);
 
 // Zod schemas
 const createUserSchema = z.object({
-  name: z.string().min(2, "Name must be at least 2 characters"),
-  email: z.string().email("Invalid email format"),
+  name: z.string().trim().regex(PERSON_NAME_REGEX, "Name must start with a letter and contain no digits or special symbols"),
+  email: z.string().trim().email("Invalid email format"),
   password: z.string().min(6, "Password must be at least 6 characters"),
-  role: z.enum(["admin", "user", "operator", "viewer"]),
-  status: z.enum(["active", "suspended", "invited"]).optional().default("active"),
+  role: z.enum(USER_ROLES),
+  status: z.enum(USER_STATUSES).optional().default("active"),
   tenantId: z.number().int().positive().optional(),
 });
+
+const updateUserSchema = z.object({
+  role: z.enum(USER_ROLES).optional(),
+  status: z.enum(USER_STATUSES).optional(),
+  name: z.string().trim().regex(PERSON_NAME_REGEX, "Name must contain letters only").optional(),
+});
+
+const createWorkOrderSchema = z.object({
+  vehicleId: z.string().trim().regex(SAFE_ID_REGEX, "Invalid vehicle ID"),
+  packId: z.string().trim().regex(SAFE_ID_REGEX, "Invalid pack ID").optional(),
+  issue: z.string().trim().min(5, "Issue description must be at least 5 characters").max(500),
+  priority: z.enum(WORK_ORDER_PRIORITIES).optional().default("routine"),
+  assignedTo: z.string().trim().regex(PERSON_NAME_REGEX, "Assignee must be a valid name").optional().default("Fleet Technician"),
+  dueDate: z.string().optional(),
+});
+
+const updateWorkOrderSchema = z.object({
+  status: z.enum(WORK_ORDER_STATUSES).optional(),
+  assignedTo: z.string().trim().regex(PERSON_NAME_REGEX, "Assignee must be a valid name").optional(),
+  priority: z.enum(WORK_ORDER_PRIORITIES).optional(),
+});
+
+async function probeThermalAiService() {
+  const aiStart = performance.now();
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 1500);
+    const aiRes = await fetch(`${thermalAiBaseUrl()}/health`, { signal: controller.signal }).catch(() => null);
+    clearTimeout(timeout);
+    const aiLatencyMs = Math.round((performance.now() - aiStart) * 10) / 10;
+    if (aiRes && aiRes.ok) {
+      return { healthy: true, latencyMs: aiLatencyMs };
+    }
+    return { healthy: false, latencyMs: aiLatencyMs };
+  } catch {
+    return { healthy: false, latencyMs: 0 };
+  }
+}
 
 function formatRelativeTime(date: Date): string {
   const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
@@ -93,12 +143,16 @@ router.get("/stats", async (req: Request, res: Response) => {
       (v) => v.sensorHealth === "faulty" || v.sensorHealth === "watch"
     ).length;
 
-    // 4. Live DB latency probe
+    // 4. Live DB, Thermal AI & Ledger measurements (zero hardcoded synthetic latencies)
     const dbStart = performance.now();
     await db.execute(sql`SELECT 1`);
     const dbLatencyMs = Math.round((performance.now() - dbStart) * 10) / 10;
 
-    // Calculate system health based on actual database connectivity and error rate
+    const [aiProbe, ledgerStatus] = await Promise.all([
+      probeThermalAiService(),
+      ledgerGateway.getStatus(),
+    ]);
+
     const systemHealth = summary.totalRequests24h > 0
       ? `${(100 - parseFloat(summary.errorRate || "0")).toFixed(2)}%`
       : "100.0%";
@@ -123,23 +177,23 @@ router.get("/stats", async (req: Request, res: Response) => {
         uptime: `${Math.floor(process.uptime() / 60)}m`,
         latency: `${summary.avgLatencyMs}ms`,
         badge: "Operational",
-        subtext: `Port ${process.env.PORT || 3001} · Latency: ${summary.avgLatencyMs}ms`,
+        subtext: `Port ${process.env.PORT || 3001} · Measured Avg Latency: ${summary.avgLatencyMs}ms`,
       },
       {
         service: "CNN-LSTM Virtual Sensor Engine",
-        status: "healthy",
-        uptime: "Active",
-        latency: "11.8ms",
-        badge: "Active",
-        subtext: `Inferences: ${Number(predCountRes?.n ?? 0).toLocaleString()} · PyTorch Worker`,
+        status: aiProbe.healthy ? "healthy" : "degraded",
+        uptime: aiProbe.healthy ? "Active" : "Offline",
+        latency: aiProbe.healthy ? `${aiProbe.latencyMs}ms` : "N/A",
+        badge: aiProbe.healthy ? "Active" : "Unavailable",
+        subtext: `Inferences: ${Number(predCountRes?.n ?? 0).toLocaleString()} · Probe: ${aiProbe.healthy ? `${aiProbe.latencyMs}ms` : "Unreachable"}`,
       },
       {
-        service: "Hyperledger Fabric Anchor Service",
-        status: "healthy",
-        uptime: "Synced",
-        latency: "8ms",
-        badge: "Synced",
-        subtext: `SHA-256 Merkle Root Commits: ${Number(txCountRes?.n ?? 0)} txs`,
+        service: "Provenance Ledger Service",
+        status: ledgerStatus.status === "connected" ? "healthy" : "degraded",
+        uptime: ledgerStatus.livePeerVerified ? "Peer Live" : "Local Adapter",
+        latency: `${dbLatencyMs}ms`,
+        badge: ledgerStatus.livePeerVerified ? "Synced" : "Adapter Active",
+        subtext: `SHA-256 Merkle Root Commits: ${Number(txCountRes?.n ?? 0)} txs (${ledgerStatus.mode})`,
       },
       {
         service: "PostgreSQL 18 Data Tier",
@@ -374,6 +428,17 @@ router.post("/users", async (req: Request, res: Response) => {
       })
       .onConflictDoNothing();
 
+    const reqUser = (req as AuthenticatedRequest).user!;
+    void writeAuditLog({
+      tenantId: targetTenantId,
+      entityType: "user",
+      entityId: String(newUser.id),
+      actionType: "ADMIN_USER_CREATED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Admin created user ${newUser.email} with role '${newUser.role}'.`,
+    });
+
     res.status(201).json({
       message: "User successfully created in pool",
       user: {
@@ -395,8 +460,20 @@ router.post("/users", async (req: Request, res: Response) => {
 // 5. PATCH /api/admin/users/:id - Update user role or status in PostgreSQL
 router.patch("/users/:id", async (req: Request, res: Response) => {
   const userId = parseInt(req.params.id as string, 10);
-  const currentAdminId = (req as any).user?.id;
-  const { role, status, name } = req.body;
+  if (Number.isNaN(userId)) {
+    return res.status(400).json({ error: "Invalid user ID" });
+  }
+  const parsed = updateUserSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Invalid user update payload",
+      details: parsed.error.issues,
+    });
+  }
+
+  const reqUser = (req as AuthenticatedRequest).user!;
+  const currentAdminId = reqUser.id;
+  const { role, status, name } = parsed.data;
 
   if (userId === currentAdminId && status === "suspended") {
     return res.status(400).json({ error: "Cannot suspend your own active administrator account" });
@@ -419,12 +496,27 @@ router.patch("/users/:id", async (req: Request, res: Response) => {
     if (role) updates.role = role;
     if (status) updates.status = status;
     if (name) updates.name = name;
+    if (role || status) {
+      updates.tokenVersion = (existing.tokenVersion || 1) + 1;
+    }
 
     const [updated] = await db
       .update(schema.users)
       .set(updates)
       .where(eq(schema.users.id, userId))
       .returning();
+
+    invalidateUserAuthCache(userId);
+
+    void writeAuditLog({
+      tenantId: reqUser.tenantId || 1,
+      entityType: "user",
+      entityId: String(userId),
+      actionType: "ADMIN_USER_UPDATED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Updated user ${updated.email} (${Object.keys(parsed.data).join(", ")}).`,
+    });
 
     res.json({
       message: "User updated successfully",
@@ -464,6 +556,19 @@ router.delete("/users/:id", async (req: Request, res: Response) => {
       return res.status(404).json({ error: "User not found" });
     }
 
+    invalidateUserAuthCache(userId);
+
+    const reqUser = (req as AuthenticatedRequest).user!;
+    void writeAuditLog({
+      tenantId: reqUser.tenantId || 1,
+      entityType: "user",
+      entityId: String(userId),
+      actionType: "ADMIN_USER_DELETED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Removed user ${deleted.email} (ID ${userId}) from platform pool.`,
+    });
+
     res.json({ message: "User deleted from pool successfully" });
   } catch (err) {
     console.error("Error deleting user from PostgreSQL:", err);
@@ -500,14 +605,20 @@ router.get("/maintenance", async (req: Request, res: Response) => {
       dueDate: o.dueDate ? new Date(o.dueDate).toISOString().split("T")[0] : "2026-10-30",
     }));
 
-    // Real DB latency probe
+    // Real live DB, AI worker & ledger probes (no synthetic latencies or static memory numbers)
     const dbStart = performance.now();
     await db.execute(sql`SELECT 1`);
     const dbLatencyMs = Math.round((performance.now() - dbStart) * 10) / 10;
     const summary = trafficTracker.getSummary();
+    const [aiProbe, ledgerStatus] = await Promise.all([
+      probeThermalAiService(),
+      ledgerGateway.getStatus(),
+    ]);
 
     const memUsage = process.memoryUsage();
     const heapUsedMb = Math.round(memUsage.heapUsed / 1024 / 1024);
+    const rssMb = Math.round(memUsage.rss / 1024 / 1024);
+    const cpuPct = `${Math.min(100, Math.round(process.cpuUsage().user / 10000) / 10)}%`;
 
     const platformServices = [
       {
@@ -515,32 +626,32 @@ router.get("/maintenance", async (req: Request, res: Response) => {
         status: "healthy",
         uptime: `${Math.floor(process.uptime() / 60)}m`,
         latency: `${summary.avgLatencyMs}ms`,
-        cpu: `${Math.min(100, Math.round(process.cpuUsage().user / 10000) / 10)}%`,
+        cpu: cpuPct,
         memory: `${heapUsedMb} MB`,
       },
       {
         service: "Thermal AI Worker (CNN-LSTM)",
-        status: "healthy",
-        uptime: "Active",
-        latency: "11.8ms",
-        cpu: "8%",
-        memory: "256 MB",
+        status: aiProbe.healthy ? "healthy" : "degraded",
+        uptime: aiProbe.healthy ? "Active" : "Offline",
+        latency: aiProbe.healthy ? `${aiProbe.latencyMs}ms` : "N/A",
+        cpu: "External Process",
+        memory: "External Process",
       },
       {
-        service: "Provenance Gateway (Local Dev Network)",
-        status: "healthy",
-        uptime: "Active",
-        latency: "8ms",
-        cpu: "4%",
-        memory: "180 MB",
+        service: "Provenance Gateway",
+        status: ledgerStatus.status === "connected" ? "healthy" : "degraded",
+        uptime: ledgerStatus.livePeerVerified ? "Peer Live" : "Local Adapter",
+        latency: `${dbLatencyMs}ms`,
+        cpu: "Shared",
+        memory: `${rssMb} MB RSS`,
       },
       {
         service: "PostgreSQL 18 Data Tier",
         status: "healthy",
         uptime: "100.0%",
         latency: `${dbLatencyMs}ms`,
-        cpu: "2%",
-        memory: "420 MB",
+        cpu: "DB Host",
+        memory: "DB Managed",
       },
     ];
 
@@ -619,7 +730,7 @@ router.post("/maintenance/diagnostics", async (req: Request, res: Response) => {
     const aiStart = performance.now();
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 2000);
-    const aiRes = await fetch("http://localhost:8000/health", { signal: controller.signal }).catch(() => null);
+    const aiRes = await fetch(`${thermalAiBaseUrl()}/health`, { signal: controller.signal }).catch(() => null);
     clearTimeout(timeout);
     const aiLatency = Math.round((performance.now() - aiStart) * 10) / 10;
 
@@ -628,14 +739,14 @@ router.post("/maintenance/diagnostics", async (req: Request, res: Response) => {
         service: "Thermal AI Worker (CNN-LSTM)",
         status: "healthy",
         latencyMs: aiLatency,
-        details: `PyTorch worker operational at http://localhost:8000 (HTTP 200)`,
+        details: `TensorFlow CNN-LSTM worker operational at ${thermalAiBaseUrl()} (HTTP 200)`,
       });
     } else {
       results.push({
         service: "Thermal AI Worker (CNN-LSTM)",
         status: "degraded",
         latencyMs: aiLatency > 0 ? aiLatency : 0,
-        details: "Local fallback mode: worker offline or idle; fallback estimator active",
+        details: "Local fallback mode: worker offline or idle; heuristic estimator active",
       });
     }
   } catch (aiErr: any) {
@@ -643,7 +754,7 @@ router.post("/maintenance/diagnostics", async (req: Request, res: Response) => {
       service: "Thermal AI Worker (CNN-LSTM)",
       status: "degraded",
       latencyMs: 0,
-      details: "PyTorch worker uncontactable on port 8000 (local heuristic fallback)",
+      details: "Thermal AI worker uncontactable (local heuristic fallback)",
     });
   }
 
@@ -682,28 +793,42 @@ router.post("/maintenance/diagnostics", async (req: Request, res: Response) => {
 
 // 8c. POST /api/admin/maintenance/work-orders - Create work order in PostgreSQL
 router.post("/maintenance/work-orders", async (req: Request, res: Response) => {
-  const { vehicleId, packId, issue, priority, assignedTo, dueDate } = req.body;
-  if (!vehicleId || !issue) {
-    return res.status(400).json({ error: "vehicleId and issue are required" });
+  const parsed = createWorkOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Invalid work order payload",
+      details: parsed.error.issues,
+    });
   }
-
+  const { vehicleId, packId, issue, priority, assignedTo, dueDate } = parsed.data;
   const orderId = `WO-${Date.now().toString().slice(-4)}`;
 
   try {
+    const reqUser = (req as AuthenticatedRequest).user!;
     const [created] = await db
       .insert(schema.workOrders)
       .values({
         id: orderId,
-        tenantId: (req as any).user?.tenantId || 1,
+        tenantId: reqUser.tenantId || 1,
         vehicleId,
         packId: packId || "B-Pack",
         issue,
-        priority: priority || "routine",
-        assignedTo: assignedTo || "Fleet Technician",
+        priority,
+        assignedTo,
         status: "open",
         dueDate: dueDate ? new Date(dueDate) : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
       })
       .returning();
+
+    void writeAuditLog({
+      tenantId: created.tenantId,
+      entityType: "work_order",
+      entityId: created.id,
+      actionType: "WORK_ORDER_CREATED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Created work order ${created.id} for vehicle ${vehicleId}.`,
+    });
 
     res.status(201).json(created);
   } catch (err) {
@@ -715,7 +840,14 @@ router.post("/maintenance/work-orders", async (req: Request, res: Response) => {
 // 8d. PATCH /api/admin/maintenance/work-orders/:id - Update work order status
 router.patch("/maintenance/work-orders/:id", async (req: Request, res: Response) => {
   const orderId = req.params.id as string;
-  const { status, assignedTo, priority } = req.body;
+  const parsed = updateWorkOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Invalid work order update payload",
+      details: parsed.error.issues,
+    });
+  }
+  const { status, assignedTo, priority } = parsed.data;
 
   try {
     const updates: Partial<typeof schema.workOrders.$inferInsert> = {
@@ -734,6 +866,17 @@ router.patch("/maintenance/work-orders/:id", async (req: Request, res: Response)
     if (!updated) {
       return res.status(404).json({ error: `Work order '${orderId}' not found` });
     }
+
+    const reqUser = (req as AuthenticatedRequest).user!;
+    void writeAuditLog({
+      tenantId: updated.tenantId,
+      entityType: "work_order",
+      entityId: orderId,
+      actionType: "WORK_ORDER_UPDATED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Updated work order ${orderId} status/priority.`,
+    });
 
     res.json(updated);
   } catch (err) {
@@ -913,6 +1056,56 @@ router.post("/billing/dev-simulate-payment", async (req: Request, res: Response)
     res.json(result);
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// 14. GET /api/admin/billing/invoices/:id/download - Download genuine persisted invoice statement as CSV
+router.get("/billing/invoices/:id/download", async (req: Request, res: Response) => {
+  const invoiceId = req.params.id as string;
+  try {
+    const [invoice] = await db
+      .select()
+      .from(schema.billingInvoices)
+      .where(eq(schema.billingInvoices.id, invoiceId))
+      .limit(1);
+
+    if (!invoice) {
+      return res.status(404).json({ error: `Invoice '${invoiceId}' not found` });
+    }
+
+    const csv = [
+      "Invoice ID,Invoice Number,Billing Period,Amount,Currency,Status,Payment Ref,Paid At",
+      [
+        invoice.id,
+        invoice.invoiceNumber,
+        invoice.billingPeriod,
+        invoice.amount,
+        invoice.currency,
+        invoice.status,
+        invoice.razorpayPaymentId || "N/A",
+        invoice.paidAt ? new Date(invoice.paidAt).toISOString() : "",
+      ]
+        .map(sanitizeCsvCell)
+        .join(","),
+    ].join("\n");
+
+    const reqUser = (req as AuthenticatedRequest).user!;
+    void writeAuditLog({
+      tenantId: invoice.tenantId ?? 1,
+      entityType: "billing_invoice",
+      entityId: invoice.id,
+      actionType: "INVOICE_DOWNLOADED",
+      performedBy: reqUser.id,
+      performedByName: reqUser.name || reqUser.email,
+      description: `Downloaded billing statement ${invoice.invoiceNumber}.`,
+    });
+
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeFilename(invoice.invoiceNumber || invoice.id)}.csv"`);
+    res.send(csv);
+  } catch (err) {
+    console.error("Error downloading invoice:", err);
+    res.status(500).json({ error: "Failed to generate invoice statement" });
   }
 });
 
