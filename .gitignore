@@ -77,3 +77,14 @@ models/
 new models/
 *.bat
 
+# Hyperledger Fabric Sensitive Crypto Material & Private Keys
+priv_sk
+*_sk
+*.key
+keystore/
+Production/fabric/crypto-config/**/keystore/
+Production/fabric/crypto-config/**/ca/*_sk
+Production/fabric/crypto-config/**/tlsca/*_sk
+Production/fabric/crypto-config/**/tls/*.key
+Production/fabric/test-crypto/*.key
+
